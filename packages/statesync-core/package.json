@@ -1,0 +1,12 @@
+{
+  "name": "@statesync/core",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": "./src/index.js",
+  "dependencies": {
+    "y-indexeddb": "9.0.12",
+    "y-websocket": "3.0.0",
+    "yjs": "13.6.27"
+  }
+}

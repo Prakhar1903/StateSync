@@ -1,0 +1,23 @@
+{
+  "name": "statesync",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "workspaces": [
+    "packages/*",
+    "apps/*",
+    "server"
+  ],
+  "engines": {
+    "node": ">=20.19.0"
+  },
+  "scripts": {
+    "dev": "concurrently --kill-others --names sync,dashboard \"npm run start -w @statesync/server\" \"npm run dev -w @statesync/dashboard\"",
+    "build": "npm run build -w @statesync/dashboard",
+    "preview": "npm run preview -w @statesync/dashboard",
+    "server": "npm run start -w @statesync/server"
+  },
+  "devDependencies": {
+    "concurrently": "9.2.5"
+  }
+}
