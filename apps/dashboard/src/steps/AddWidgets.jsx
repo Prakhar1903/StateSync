@@ -4,13 +4,13 @@ const choices = [
   { type: 'table', symbol: '▤', title: 'table', detail: 'Display sample records' },
 ]
 
-export function AddWidgets({ onAdd }) {
+export function AddWidgets({ readOnly, onAdd }) {
   return (
     <section className="panel-content">
       <h2>Widget library</h2>
       <div className="choice-list">
         {choices.map(({ type, symbol, title, detail }) => (
-          <button className="choice widget-choice" key={type} type="button" onClick={() => onAdd(type)}>
+          <button className="choice widget-choice" key={type} type="button" disabled={readOnly} onClick={() => onAdd(type)}>
             <span className="choice-icon" aria-hidden="true">{symbol}</span>
             <span><strong>Add {title}</strong><small>{detail}</small></span>
           </button>

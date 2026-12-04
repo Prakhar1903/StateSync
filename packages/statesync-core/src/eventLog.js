@@ -1,9 +1,17 @@
-export function createEventLog(doc, userId, device) {
-  const log = doc.getArray('events')
+import { createId } from './documentState.js'
+
+export function createEventLog(getDoc, userId, device, canEdit = () => true, onLogEntry = null) {
+  const resolveDoc = typeof getDoc === 'function' ? getDoc : () => getDoc
   return {
-    log,
+    get log() {
+      return resolveDoc().getArray('events')
+    },
     logEvent(op, payload) {
-      log.push([{ t: Date.now(), userId, device, op, payload }])
+      if (!canEdit()) return null
+      const id = createId()
+      resolveDoc().getArray('events').push([{ id, t: Date.now(), userId, device, op, payload }])
+      onLogEntry?.(id)
+      return id
     },
   }
 }

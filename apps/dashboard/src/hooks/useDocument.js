@@ -2,15 +2,22 @@ import { useEffect, useMemo, useState } from 'react'
 import { createDocumentState } from '@statesync/core'
 
 export function useDocument(engine) {
-  const document = useMemo(() => createDocumentState(engine.doc, engine.logEvent), [engine])
+  const [doc, setDoc] = useState(engine.getDoc)
+
+  useEffect(() => engine.onDocChange(nextDoc => setDoc(nextDoc)), [engine])
+
+  const document = useMemo(
+    () => createDocumentState(doc, engine.logEvent, engine.canEdit, engine.deviceId),
+    [doc, engine],
+  )
   const [state, setState] = useState(document.read)
 
   useEffect(() => {
     const read = () => setState(document.read())
-    engine.doc.on('update', read)
+    doc.on('update', read)
     read()
-    return () => engine.doc.off('update', read)
-  }, [engine, document])
+    return () => doc.off('update', read)
+  }, [doc, document])
 
   return [state, document]
 }

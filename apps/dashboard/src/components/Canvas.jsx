@@ -1,7 +1,7 @@
 import { useLayoutEffect, useRef, useState } from 'react'
 import { WidgetPreview } from './WidgetPreview.jsx'
 
-function Widget({ widget, selected, dataset, onSelect, onMove }) {
+function Widget({ widget, selected, dataset, readOnly, onSelect, onMove }) {
   const card = useRef(null)
   const drag = useRef(null)
   const [preview, setPreview] = useState(null)
@@ -21,7 +21,7 @@ function Widget({ widget, selected, dataset, onSelect, onMove }) {
   }
 
   function begin(event) {
-    if (event.button !== 0) return
+    if (readOnly || event.button !== 0) return
     event.currentTarget.setPointerCapture(event.pointerId)
     const viewport = card.current.parentElement.parentElement
     drag.current = {
@@ -57,6 +57,7 @@ function Widget({ widget, selected, dataset, onSelect, onMove }) {
   }
 
   function nudge(event) {
+    if (readOnly) return
     const offsets = { ArrowLeft: [-16, 0], ArrowRight: [16, 0], ArrowUp: [0, -16], ArrowDown: [0, 16] }
     if (!Object.hasOwn(offsets, event.key)) return
     event.preventDefault()
@@ -72,7 +73,8 @@ function Widget({ widget, selected, dataset, onSelect, onMove }) {
         <button type="button" className="widget-title" aria-pressed={selected}
           onClick={() => onSelect(widget.id)}>{widget.title}</button>
         <button type="button" className="drag-handle" aria-label={`Move ${widget.title}`}
-          title="Drag or use arrow keys" onPointerDown={begin} onPointerMove={move}
+          title={readOnly ? 'View only' : 'Drag or use arrow keys'} disabled={readOnly}
+          onPointerDown={begin} onPointerMove={move}
           onPointerUp={drop} onPointerCancel={cancel} onLostPointerCapture={cancel}
           onKeyDown={nudge}>⠿</button>
       </header>
@@ -82,20 +84,27 @@ function Widget({ widget, selected, dataset, onSelect, onMove }) {
   )
 }
 
-export function Canvas({ widgets, dataset, selectedId, scroll, onSelect, onScroll, onMove }) {
+export function Canvas({ widgets, dataset, selectedId, scroll, restoreToken = 0, readOnly, onSelect, onScroll, onMove }) {
   const viewport = useRef(null)
-  const lastPosition = useRef(null)
+  const lastPosition = useRef({ x: scroll.x, y: scroll.y })
+  const suppressScroll = useRef(false)
 
   useLayoutEffect(() => {
     const element = viewport.current
     if (element.scrollLeft !== scroll.x || element.scrollTop !== scroll.y) {
+      suppressScroll.current = true
       element.scrollTo(scroll.x, scroll.y)
+      requestAnimationFrame(() => {
+        suppressScroll.current = false
+      })
     }
     lastPosition.current = { x: element.scrollLeft, y: element.scrollTop }
-  }, [scroll.x, scroll.y])
+  }, [scroll.x, scroll.y, restoreToken])
 
   function recordScroll(event) {
+    if (suppressScroll.current) return
     const { scrollLeft: x, scrollTop: y } = event.currentTarget
+    if (x === scroll.x && y === scroll.y) return
     if (lastPosition.current?.x === x && lastPosition.current?.y === y) return
     lastPosition.current = { x, y }
     onScroll({ x, y })
@@ -112,7 +121,7 @@ export function Canvas({ widgets, dataset, selectedId, scroll, onSelect, onScrol
           {!widgets.length && <p className="empty-canvas">Add a widget to start building your dashboard.</p>}
           {widgets.map(widget => (
             <Widget key={widget.id} widget={widget} dataset={dataset} selected={widget.id === selectedId}
-              onSelect={onSelect} onMove={onMove} />
+              readOnly={readOnly} onSelect={onSelect} onMove={onMove} />
           ))}
         </div>
       </div>
