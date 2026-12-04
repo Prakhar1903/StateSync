@@ -1,4 +1,7 @@
+import { randomBytes } from 'node:crypto'
 import { createServer } from 'node:http'
+import { readFile, stat } from 'node:fs/promises'
+import { extname, join, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import * as decoding from 'lib0/decoding'
 import * as syncProtocol from 'y-protocols/sync'
@@ -13,6 +16,17 @@ const maxPayloadBytes = 16 * 1024 * 1024
 const wsMessageSync = 0
 const wsMessageAwareness = 1
 const wsMessageQueryAwareness = 3
+
+const MIME_TYPES = Object.freeze({
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.webmanifest': 'application/manifest+json; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.ico': 'image/x-icon',
+})
 
 function hasYjsOperations(update, serverDoc) {
   try {
@@ -112,15 +126,56 @@ function extractBearerToken(request) {
 
 export async function createStateSyncServer({
   directory = process.env.STATESYNC_DATA_DIR || fileURLToPath(new URL('../data/', import.meta.url)),
+  staticDir = null,
+  handoffTtlMs = 2 * 60 * 1000,
+  accessGate = process.env.STATESYNC_ACCESS_KEY || '',
 } = {}) {
   const auth = await createAuthStore(directory)
   const store = createStore(directory, auth)
   const sockets = new WebSocketServer({ noServer: true, maxPayload: maxPayloadBytes })
+  const handoffs = new Map()
+  const resolvedStaticDir = staticDir ? resolve(staticDir) : null
+
+  function pruneExpiredHandoffs() {
+    const now = Date.now()
+    for (const [code, entry] of handoffs.entries()) {
+      if (now > entry.expiresAt) handoffs.delete(code)
+    }
+  }
+
+  async function tryServeStatic(pathname, response) {
+    if (!resolvedStaticDir) return false
+    const clean = pathname === '/' ? '/index.html' : pathname
+    const candidate = resolve(resolvedStaticDir, '.' + clean)
+    if (candidate !== resolvedStaticDir && !candidate.startsWith(resolvedStaticDir + sep)) {
+      return false
+    }
+    let filePath = candidate
+    try {
+      const info = await stat(filePath)
+      if (!info.isFile()) throw new Error('Not a file')
+    } catch {
+      filePath = join(resolvedStaticDir, 'index.html')
+    }
+    try {
+      const data = await readFile(filePath)
+      const ext = extname(filePath)
+      const mime = MIME_TYPES[ext] || 'application/octet-stream'
+      const cacheControl = filePath.includes(`${sep}assets${sep}`)
+        ? 'public, max-age=31536000, immutable'
+        : 'no-cache'
+      response.writeHead(200, { 'Content-Type': mime, 'Cache-Control': cacheControl })
+      response.end(data)
+      return true
+    } catch {
+      return false
+    }
+  }
 
   const server = createServer(async (request, response) => {
     response.setHeader('Access-Control-Allow-Origin', '*')
     response.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS')
-    response.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-StateSync-Action-Ids')
+    response.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-StateSync-Action-Ids, X-Demo-Gate')
 
     if (request.method === 'OPTIONS') {
       response.writeHead(204).end()
@@ -134,9 +189,41 @@ export async function createStateSyncServer({
       return
     }
 
+    if (url.pathname === '/ping' && request.method === 'GET') {
+      sendJson(response, 200, { ok: true, t: Date.now() })
+      return
+    }
+
+    if (url.pathname === '/stress-report' && request.method === 'GET') {
+      const candidates = [
+        process.env.STATESYNC_STRESS_REPORT,
+        join(directory, 'stress-report.json'),
+        fileURLToPath(new URL('../stress-report.json', import.meta.url)),
+      ].filter(Boolean)
+      let report = null
+      for (const candidate of candidates) {
+        try {
+          const text = await readFile(candidate, 'utf8')
+          report = JSON.parse(text)
+          break
+        } catch (err) {
+          if (err.code !== 'ENOENT') break
+        }
+      }
+      sendJson(response, 200, { report })
+      return
+    }
+
     if (url.pathname === '/login' && request.method === 'POST') {
       try {
         const body = await readJson(request)
+        if (accessGate) {
+          const provided = body?.accessKey || request.headers['x-demo-gate'] || ''
+          if (provided !== accessGate) {
+            sendJson(response, 403, { error: 'Demo access key required' })
+            return
+          }
+        }
         const userId = typeof body?.userId === 'string' ? body.userId.trim() : ''
         const user = auth.getUser(userId)
         if (!user) {
@@ -149,6 +236,85 @@ export async function createStateSyncServer({
           userId: user.userId,
           name: user.name,
           role: user.role,
+        })
+      } catch (error) {
+        sendJson(response, error.status || 400, { error: error.message })
+      }
+      return
+    }
+
+    if (url.pathname === '/handoff' && request.method === 'POST') {
+      const token = extractBearerToken(request)
+      const user = auth.verifyToken(token)
+      if (!user) {
+        sendJson(response, 401, { error: 'Invalid or missing token' })
+        return
+      }
+      try {
+        const body = await readJson(request).catch(() => ({}))
+        pruneExpiredHandoffs()
+        const code = randomBytes(24).toString('base64url')
+        const now = Date.now()
+        const expiresAt = now + handoffTtlMs
+        handoffs.set(code, {
+          code,
+          userId: user.userId,
+          dashboardId: typeof body?.dashboardId === 'string' ? body.dashboardId : 'studio',
+          sourceDeviceId: typeof body?.deviceId === 'string' ? body.deviceId : null,
+          createdAt: now,
+          expiresAt,
+          redeemed: false,
+        })
+        sendJson(response, 200, {
+          code,
+          userId: user.userId,
+          expiresAt,
+          ttlSeconds: Math.round(handoffTtlMs / 1000),
+        })
+      } catch (error) {
+        sendJson(response, error.status || 400, { error: error.message })
+      }
+      return
+    }
+
+    if (url.pathname === '/handoff/redeem' && request.method === 'POST') {
+      try {
+        const body = await readJson(request)
+        const code = typeof body?.code === 'string' ? body.code.trim() : ''
+        if (!code) {
+          sendJson(response, 400, { error: 'Missing handoff code' })
+          return
+        }
+        const entry = handoffs.get(code)
+        if (!entry) {
+          sendJson(response, 404, { error: 'Invalid or already used handoff code' })
+          return
+        }
+        if (entry.redeemed) {
+          sendJson(response, 409, { error: 'Handoff code has already been redeemed' })
+          return
+        }
+        if (Date.now() > entry.expiresAt) {
+          handoffs.delete(code)
+          sendJson(response, 410, { error: 'Handoff code has expired' })
+          return
+        }
+        // Mark redeemed and delete synchronously before any await so concurrent redemptions are atomic.
+        entry.redeemed = true
+        handoffs.delete(code)
+
+        const user = auth.getUser(entry.userId)
+        if (!user) {
+          sendJson(response, 404, { error: 'User no longer exists' })
+          return
+        }
+        const token = auth.issueToken(user.userId)
+        sendJson(response, 200, {
+          token,
+          userId: user.userId,
+          name: user.name,
+          role: user.role,
+          dashboardId: entry.dashboardId,
         })
       } catch (error) {
         sendJson(response, error.status || 400, { error: error.message })
@@ -220,6 +386,9 @@ export async function createStateSyncServer({
 
     const [, prefix, room] = url.pathname.split('/')
     if (prefix !== 'durable' || !validRoom.test(room || '')) {
+      if (request.method === 'GET' && await tryServeStatic(url.pathname, response)) {
+        return
+      }
       response.writeHead(404).end()
       return
     }

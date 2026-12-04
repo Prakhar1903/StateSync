@@ -1,3 +1,6 @@
+import { createId } from './documentState.js'
+import { EVENT_SCHEMA_VERSION } from './replay.js'
+
 export const draftOrigin = Symbol('draft edit')
 
 export function getDeviceLabel(deviceId) {
@@ -91,15 +94,49 @@ export function countDraftChanges(drafts) {
   return count
 }
 
-export function createSessionState(session, dashboardId, deviceId) {
+export function createSessionState(
+  session,
+  dashboardId,
+  deviceId,
+  isEffectiveOnline = () => (typeof navigator?.onLine === 'boolean' ? navigator.onLine : true),
+) {
   const state = session.getMap('state')
+  const history = session.getArray('sessionHistory')
   const deviceLabel = getDeviceLabel(deviceId)
 
   function getSession() {
     return normalizeSessionData(state.toJSON(), dashboardId)
   }
 
-  function applyPatch(patch, { origin, touchActivity = false, startWork = false } = {}) {
+  function getSessionHistory() {
+    return history.toJSON()
+  }
+
+  function pushSessionHistory(kind, payload, { origin, coalesceScroll = false } = {}) {
+    const entry = {
+      schemaVersion: EVENT_SCHEMA_VERSION,
+      id: createId(),
+      t: Date.now(),
+      deviceId,
+      deviceLabel,
+      kind,
+      offline: !isEffectiveOnline(),
+      payload,
+    }
+    session.transact(() => {
+      if (coalesceScroll && history.length > 0) {
+        const last = history.get(history.length - 1)
+        if (last?.kind === 'scroll' && last?.deviceId === deviceId && entry.t - last.t < 400) {
+          history.delete(history.length - 1, 1)
+        }
+      }
+      history.push([entry])
+    }, origin)
+    return entry
+  }
+
+  function applyPatch(patch, { origin, touchActivity = false, startWork = false, recordHistory = true } = {}) {
+    const prev = getSession()
     const nextPatch = { ...patch }
     if (touchActivity) {
       nextPatch.lastDeviceId = deviceId
@@ -113,6 +150,38 @@ export function createSessionState(session, dashboardId, deviceId) {
       for (const [key, value] of Object.entries(nextPatch)) {
         if (JSON.stringify(state.get(key)) !== JSON.stringify(value)) {
           state.set(key, value)
+        }
+      }
+      if (recordHistory) {
+        const now = Date.now()
+        const pushEntry = (kind, payload, coalesceScroll = false) => {
+          const entry = {
+            schemaVersion: EVENT_SCHEMA_VERSION,
+            id: createId(),
+            t: now,
+            deviceId,
+            deviceLabel,
+            kind,
+            offline: !isEffectiveOnline(),
+            payload,
+          }
+          if (coalesceScroll && history.length > 0) {
+            const last = history.get(history.length - 1)
+            if (last?.kind === 'scroll' && last?.deviceId === deviceId && now - last.t < 400) {
+              history.delete(history.length - 1, 1)
+            }
+          }
+          history.push([entry])
+        }
+        if (Object.hasOwn(patch, 'workflowStep') && patch.workflowStep !== prev.workflowStep) {
+          pushEntry('step', { workflowStep: patch.workflowStep })
+        }
+        if (Object.hasOwn(patch, 'selectedWidgetId') && patch.selectedWidgetId !== prev.selectedWidgetId) {
+          pushEntry('select', { selectedWidgetId: patch.selectedWidgetId })
+        }
+        if (Object.hasOwn(patch, 'canvasScroll')
+          && JSON.stringify(patch.canvasScroll) !== JSON.stringify(prev.canvasScroll)) {
+          pushEntry('scroll', { canvasScroll: patch.canvasScroll }, true)
         }
       }
     }, origin)
@@ -149,21 +218,34 @@ export function createSessionState(session, dashboardId, deviceId) {
         draftFocus: nextFocus,
         draft: null,
       },
-      { origin: draftOrigin, touchActivity: true, startWork: true },
+      { origin: draftOrigin, touchActivity: true, startWork: true, recordHistory: false },
     )
+    pushSessionHistory('draft', {
+      widgetId,
+      field,
+      value,
+      drafts: nextDrafts,
+      draftFocus: nextFocus,
+    }, { origin: draftOrigin })
   }
 
   function setDraftFocus(widgetId, field) {
     if (field !== 'title' && field !== 'filter') return
     const current = getSession()
     if (current.draftFocus?.widgetId === widgetId && current.draftFocus?.field === field) return
+    const nextFocus = { widgetId, field }
     applyPatch(
       {
         dashboardId,
-        draftFocus: { widgetId, field },
+        draftFocus: nextFocus,
       },
-      { origin: draftOrigin, touchActivity: true },
+      { origin: draftOrigin, touchActivity: true, recordHistory: false },
     )
+    pushSessionHistory('focus', {
+      widgetId,
+      field,
+      draftFocus: nextFocus,
+    }, { origin: draftOrigin })
   }
 
   function clearWidgetDrafts(widgetId) {
@@ -180,15 +262,44 @@ export function createSessionState(session, dashboardId, deviceId) {
         draftFocus: nextFocus,
         ...(hadLegacy ? { draft: null } : {}),
       },
-      { touchActivity: true },
+      { touchActivity: true, recordHistory: false },
     )
+    pushSessionHistory('clearDraft', {
+      widgetId,
+      drafts: nextDrafts,
+      draftFocus: nextFocus,
+    })
+  }
+
+  function recordResumeMarker(snapshot) {
+    return pushSessionHistory('resume', {
+      workflowStep: snapshot.workflowStep,
+      selectedWidgetId: snapshot.selectedWidgetId,
+      canvasScroll: snapshot.canvasScroll,
+      drafts: snapshot.drafts,
+      draftFocus: snapshot.draftFocus,
+      fromDeviceId: snapshot.lastDeviceId,
+      fromDeviceLabel: snapshot.lastDeviceLabel,
+    })
+  }
+
+  function recordStartFreshMarker() {
+    return pushSessionHistory('startFresh', {})
+  }
+
+  function recordNetworkTransition(info) {
+    return pushSessionHistory('network', info)
   }
 
   return {
     getSession,
+    getSessionHistory,
     setSession,
     setDraftField,
     setDraftFocus,
     clearWidgetDrafts,
+    recordResumeMarker,
+    recordStartFreshMarker,
+    recordNetworkTransition,
   }
 }

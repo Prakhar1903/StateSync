@@ -1,7 +1,9 @@
 import { IndexeddbPersistence } from 'y-indexeddb'
 import { WebsocketProvider } from 'y-websocket'
 import * as Y from 'yjs'
+import { createMetricsTracker } from './metrics.js'
 import { createNetworkStatus } from './network.js'
+import { createNetworkSimulator } from './networkSim.js'
 import { openOutbox } from './outbox.js'
 import { fallbackActionForBatch, isSharedRoom, reconcileSharedActions } from './reconcile.js'
 import { draftOrigin } from './sessionState.js'
@@ -12,6 +14,7 @@ const retryDelay = 1000
 export function connectRooms({ rooms, serverUrl, userId, dashboardId, deviceId, identity, createActionId }) {
   const pending = new Set()
   const actionsById = new Map()
+  const rejectedActionIds = new Set()
   const scope = JSON.stringify([userId, dashboardId])
   const abort = new AbortController()
   const identitySubscribers = new Set()
@@ -36,9 +39,35 @@ export function connectRooms({ rooms, serverUrl, userId, dashboardId, deviceId, 
   const endpoint = base.href.replace(/\/$/, '')
   const durableEndpoint = identity.httpOrigin + '/durable/'
 
+  let lastRecordedOnline = typeof navigator?.onLine === 'boolean' ? navigator.onLine : true
+  let readyResolved = false
+  let lastSimEffective = lastRecordedOnline
+
+  const sim = createNetworkSimulator({
+    onStateChange(simState) {
+      if (destroyed) return
+      if (simState.effectiveOnline !== lastSimEffective) {
+        lastSimEffective = simState.effectiveOnline
+        void onConnectivity()
+      } else {
+        network.notify()
+        schedule()
+      }
+    },
+  })
+
+  function isEffectiveOnline() {
+    return sim.isEffectiveOnline()
+  }
+
+  const metrics = createMetricsTracker({
+    httpOrigin: identity.httpOrigin,
+    getEffectiveOnline: isEffectiveOnline,
+  })
+
   function canEdit() {
     const role = currentIdentity?.role
-    const roleVerified = navigator.onLine ? currentIdentity?.verified : hasVerifiedOnline
+    const roleVerified = isEffectiveOnline() ? currentIdentity?.verified : hasVerifiedOnline
     return (role === 'editor' || role === 'admin') && Boolean(roleVerified)
   }
 
@@ -55,6 +84,7 @@ export function connectRooms({ rooms, serverUrl, userId, dashboardId, deviceId, 
   function applyAuthToProviders(auth) {
     hasVerifiedOnline = true
     currentIdentity = auth
+    metrics.recordSocketConnectStart()
     for (const room of connections) {
       if (room.provider.params.token !== auth.token) room.provider.disconnect()
       room.provider.params = {
@@ -101,6 +131,8 @@ export function connectRooms({ rooms, serverUrl, userId, dashboardId, deviceId, 
     return [...grouped.values()].sort((a, b) => (a.t || 0) - (b.t || 0))
   }
 
+  const SimulatedWS = sim.createWebSocketClass(globalThis.WebSocket)
+
   const connections = rooms.map(([name, doc]) => {
     const cache = new IndexeddbPersistence(`${userId}:${name}`, doc)
     // WebSocket replicas only receive server state. Browser edits go through the
@@ -109,6 +141,7 @@ export function connectRooms({ rooms, serverUrl, userId, dashboardId, deviceId, 
     const provider = new WebsocketProvider(endpoint, name, replica, {
       connect: false,
       disableBc: true,
+      WebSocketPolyfill: SimulatedWS,
       params: {
         userId,
         deviceId,
@@ -116,7 +149,12 @@ export function connectRooms({ rooms, serverUrl, userId, dashboardId, deviceId, 
       },
     })
     const roomObj = { name, doc, cache, replica, provider, draftUntil: 0, onUpdate: null, onSync: null }
-    replica.on('update', update => Y.applyUpdate(roomObj.doc, update, provider))
+    replica.on('update', update => {
+      Y.applyUpdate(roomObj.doc, update, provider)
+      if (readyResolved && roomObj.name.startsWith('dashboard:') && update.length > 2) {
+        metrics.recordRemoteDocUpdate()
+      }
+    })
     return roomObj
   })
 
@@ -126,12 +164,13 @@ export function connectRooms({ rooms, serverUrl, userId, dashboardId, deviceId, 
       batches: pending.size,
       actions: buildPendingActions(),
       uploadsPaused,
+      simulation: sim.getState(),
     }),
   )
 
   function schedule() {
     clearTimeout(timer)
-    if (destroyed || !outbox || running || uploadsPaused || !navigator.onLine) return
+    if (destroyed || !outbox || running || uploadsPaused || !isEffectiveOnline()) return
     const available = connections.filter(room => room.provider.synced
       && [...pending].some(batch => batch.room === room.name))
     if (!available.length) return
@@ -154,11 +193,19 @@ export function connectRooms({ rooms, serverUrl, userId, dashboardId, deviceId, 
     if (completedIds.length && outbox) {
       outbox.removeActions(completedIds).catch(() => {})
     }
+    for (const id of completedIds) {
+      const rejected = rejectedActionIds.delete(id)
+      const ackId = rejected ? null : id
+      metrics.recordActionAcked(ackId, pending.size)
+    }
+    if (!completedIds.length && pending.size === 0) {
+      metrics.recordActionAcked(null, 0)
+    }
   }
 
   async function fetchServerReceipts(actionIds, token) {
     if (!actionIds.length) return {}
-    const response = await fetch(
+    const response = await sim.simulatedFetch(
       `${identity.httpOrigin}/durable/receipts?actions=${encodeURIComponent(actionIds.join(','))}`,
       {
         method: 'GET',
@@ -214,6 +261,7 @@ export function connectRooms({ rooms, serverUrl, userId, dashboardId, deviceId, 
       scope,
     })
 
+    for (const item of newRejected) rejectedActionIds.add(item.id)
     if (newRejected.length && outbox) {
       await outbox.putRejected(newRejected)
       if (destroyed) return
@@ -231,11 +279,11 @@ export function connectRooms({ rooms, serverUrl, userId, dashboardId, deviceId, 
   }
 
   async function flush() {
-    if (uploadsPaused) return
+    if (uploadsPaused || !isEffectiveOnline()) return
     running = true
     try {
       for (const room of connections) {
-        if (destroyed || uploadsPaused || !navigator.onLine) break
+        if (destroyed || uploadsPaused || !isEffectiveOnline()) break
         if (!room.provider.synced || room.draftUntil > Date.now()) continue
         const batches = [...pending].filter(batch => batch.room === room.name)
         if (!batches.length) continue
@@ -249,7 +297,8 @@ export function connectRooms({ rooms, serverUrl, userId, dashboardId, deviceId, 
           save(batch)
           await batch.saved
         }))
-        if (destroyed || uploadsPaused || room.draftUntil > Date.now()) continue
+        if (destroyed || uploadsPaused || !isEffectiveOnline() || room.draftUntil > Date.now()) continue
+        metrics.recordQueueDrainStart()
         const actionIds = [...new Set(batches.map(b => b.actionId).filter(Boolean))]
         const headers = { 'Content-Type': 'application/octet-stream' }
         if (currentIdentity?.token) {
@@ -258,14 +307,14 @@ export function connectRooms({ rooms, serverUrl, userId, dashboardId, deviceId, 
         if (actionIds.length) {
           headers['X-StateSync-Action-Ids'] = JSON.stringify(actionIds)
         }
-        const response = await fetch(durableEndpoint + room.name, {
+        const response = await sim.simulatedFetch(durableEndpoint + room.name, {
           method: 'POST',
           headers,
           body: Y.mergeUpdates(batches.map(batch => batch.update)),
-          signal: AbortSignal.any([abort.signal, AbortSignal.timeout(5000)]),
+          signal: AbortSignal.any([abort.signal, AbortSignal.timeout(15000)]),
         })
         if (response.status === 401 || response.status === 403) {
-          if (!destroyed && navigator.onLine) {
+          if (!destroyed && isEffectiveOnline()) {
             if (response.status === 401) identity.clearStoredAuth(userId)
             void onConnectivity()
           }
@@ -379,11 +428,15 @@ export function connectRooms({ rooms, serverUrl, userId, dashboardId, deviceId, 
         proposal: action.proposal,
       }
       pending.add(batch)
+      metrics.recordActionQueued(action.actionId, !isEffectiveOnline())
       save(batch)
       network.notify()
       schedule()
     }
     room.onSync = () => {
+      if (connections.every(r => r.provider.synced)) {
+        metrics.recordSocketSynced()
+      }
       network.notify()
       schedule()
     }
@@ -419,14 +472,31 @@ export function connectRooms({ rooms, serverUrl, userId, dashboardId, deviceId, 
     }
   }
 
+  const networkTransitionSubscribers = new Set()
+
+  function emitNetworkTransition(effectiveOnline, simulatedMode = 'online') {
+    if (readyResolved && lastRecordedOnline !== effectiveOnline) {
+      lastRecordedOnline = effectiveOnline
+      metrics.onEffectiveOnlineChange(effectiveOnline)
+      for (const cb of networkTransitionSubscribers) {
+        cb({ effectiveOnline, simulatedMode, online: navigator.onLine })
+      }
+    } else if (!readyResolved) {
+      lastRecordedOnline = effectiveOnline
+    }
+  }
+
   async function onConnectivity() {
     if (destroyed) return
     clearTimeout(identityTimer)
     identityCheck?.abort()
     uploadsPaused = true
-    currentIdentity = { ...currentIdentity, verified: false, offline: !navigator.onLine }
+    const effectiveOnline = isEffectiveOnline()
+    lastSimEffective = effectiveOnline
+    emitNetworkTransition(effectiveOnline, sim.getState().mode)
+    currentIdentity = { ...currentIdentity, verified: false, offline: !effectiveOnline }
     notifyIdentity()
-    if (!navigator.onLine) {
+    if (!effectiveOnline) {
       for (const room of connections) room.provider.disconnect()
       network.notify()
       schedule()
@@ -436,9 +506,12 @@ export function connectRooms({ rooms, serverUrl, userId, dashboardId, deviceId, 
     network.notify()
     const check = new AbortController()
     identityCheck = check
-    const signal = AbortSignal.any([check.signal, AbortSignal.timeout(5000)])
-    const auth = await identity.resolveAuth(userId, signal).catch(() => null)
-    if (check.signal.aborted || destroyed || !navigator.onLine) return currentIdentity
+    const signal = AbortSignal.any([check.signal, AbortSignal.timeout(15000)])
+    const auth = await identity.resolveAuth(userId, signal, {
+      online: isEffectiveOnline(),
+      fetchFn: sim.simulatedFetch,
+    }).catch(() => null)
+    if (check.signal.aborted || destroyed || !isEffectiveOnline()) return currentIdentity
     if (!auth?.verified) {
       identityTimer = setTimeout(onConnectivity, retryDelay)
       return currentIdentity
@@ -452,7 +525,7 @@ export function connectRooms({ rooms, serverUrl, userId, dashboardId, deviceId, 
   }
 
   function waitForInitialSync(timeoutMs = 4000) {
-    if (!navigator.onLine || !currentIdentity?.verified) return Promise.resolve()
+    if (!isEffectiveOnline() || !currentIdentity?.verified) return Promise.resolve()
     if (connections.every(room => room.provider.synced)) return Promise.resolve()
     return new Promise(resolve => {
       let done = false
@@ -465,7 +538,7 @@ export function connectRooms({ rooms, serverUrl, userId, dashboardId, deviceId, 
         resolve()
       }
       const check = () => {
-        if (destroyed || !navigator.onLine || connections.every(room => room.provider.synced)) {
+        if (destroyed || !isEffectiveOnline() || connections.every(room => room.provider.synced)) {
           finish()
         }
       }
@@ -491,6 +564,7 @@ export function connectRooms({ rooms, serverUrl, userId, dashboardId, deviceId, 
     ])
     if (destroyed) return
     rejectedItems = savedRejected
+    for (const item of savedRejected) rejectedActionIds.add(item.id)
     notifyRejected()
     for (const action of savedActions) {
       actionsById.set(action.actionId, action)
@@ -509,11 +583,92 @@ export function connectRooms({ rooms, serverUrl, userId, dashboardId, deviceId, 
     await onConnectivity()
     if (destroyed) return
     await waitForInitialSync()
+    readyResolved = true
+    lastRecordedOnline = isEffectiveOnline()
+    metrics.startPingPolling()
   })
+
+  function hasPendingSession() {
+    const sessionRoomName = `session:${userId}`
+    return [...pending].some(batch => batch.room === sessionRoomName)
+  }
+
+  async function waitForSessionAck(timeoutMs = 15000) {
+    if (!hasPendingSession() && pending.size === 0) return
+    if (!isEffectiveOnline()) {
+      throw new Error('Cannot create handoff while offline; session changes are still pending')
+    }
+    await new Promise((resolve, reject) => {
+      let done = false
+      const finish = err => {
+        if (done) return
+        done = true
+        clearTimeout(timeout)
+        unsub()
+        if (err) reject(err)
+        else resolve()
+      }
+      const check = () => {
+        if (destroyed) {
+          finish(new Error('Workspace closed'))
+          return
+        }
+        if (!isEffectiveOnline()) {
+          finish(new Error('Went offline while waiting for session durable acknowledgement'))
+          return
+        }
+        if (!hasPendingSession() && pending.size === 0) {
+          finish()
+        }
+      }
+      const timeout = setTimeout(() => {
+        finish(new Error('Timed out waiting for session durable acknowledgement'))
+      }, timeoutMs)
+      const unsub = network.subscribe(check)
+      schedule()
+    })
+  }
+
+  async function createHandoff() {
+    if (!isEffectiveOnline()) {
+      throw new Error('Cannot hand off while offline')
+    }
+    await waitForSessionAck()
+    if (!currentIdentity?.token) {
+      throw new Error('Not authenticated')
+    }
+    return identity.createHandoffCode(
+      currentIdentity.token,
+      { dashboardId, deviceId },
+      abort.signal,
+      sim.simulatedFetch,
+    )
+  }
 
   return {
     ready,
     canEdit,
+    isEffectiveOnline,
+    hasPendingSession,
+    waitForSessionAck,
+    createHandoff,
+    getNetworkSimState: sim.getState,
+    setNetworkSimulation: sim.setConfig,
+    onNetworkSimChange: sim.subscribe,
+    getMetrics: metrics.getMetrics,
+    onMetricsChange: metrics.onMetricsChange,
+    resetMetrics: metrics.reset,
+    exportMetricsJson: metrics.exportJson,
+    samplePing: metrics.samplePing,
+    loadStressReport: metrics.loadStressReport,
+    markResumeStart: metrics.markResumeStart,
+    markResumeRendered: metrics.markResumeRendered,
+    recordMetricsConflicts: metrics.recordConflicts,
+    recordMetricsConflictResolved: metrics.recordConflictResolved,
+    onEffectiveNetworkTransition(callback) {
+      networkTransitionSubscribers.add(callback)
+      return () => networkTransitionSubscribers.delete(callback)
+    },
     runAction,
     attachLogEvent,
     getDoc: () => connections[0].doc,
@@ -567,9 +722,12 @@ export function connectRooms({ rooms, serverUrl, userId, dashboardId, deviceId, 
       window.removeEventListener('online', onConnectivity)
       window.removeEventListener('offline', onConnectivity)
       network.destroy()
+      sim.destroy()
+      metrics.destroy()
       identitySubscribers.clear()
       rejectedSubscribers.clear()
       docSubscribers.clear()
+      networkTransitionSubscribers.clear()
       for (const room of connections) {
         room.doc.off('update', room.onUpdate)
         room.provider.off('sync', room.onSync)

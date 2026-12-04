@@ -15,7 +15,9 @@
     "dev": "concurrently --kill-others --names sync,dashboard \"npm run start -w @statesync/server\" \"npm run dev -w @statesync/dashboard\"",
     "build": "npm run build -w @statesync/dashboard",
     "preview": "npm run preview -w @statesync/dashboard",
-    "server": "npm run start -w @statesync/server"
+    "server": "npm run start -w @statesync/server",
+    "demo": "npm run build && node server/src/index.js --demo",
+    "test:stress": "node scripts/stress.mjs"
   },
   "devDependencies": {
     "concurrently": "9.2.5"

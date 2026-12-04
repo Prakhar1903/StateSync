@@ -1,7 +1,7 @@
 import { useLayoutEffect, useRef, useState } from 'react'
 import { WidgetPreview } from './WidgetPreview.jsx'
 
-function Widget({ widget, selected, dataset, readOnly, onSelect, onMove }) {
+function Widget({ widget, selected, dataset, readOnly, onSelect, onMove, onDelete }) {
   const card = useRef(null)
   const drag = useRef(null)
   const [preview, setPreview] = useState(null)
@@ -72,11 +72,18 @@ function Widget({ widget, selected, dataset, readOnly, onSelect, onMove }) {
       <header className="widget-header">
         <button type="button" className="widget-title" aria-pressed={selected}
           onClick={() => onSelect(widget.id)}>{widget.title}</button>
-        <button type="button" className="drag-handle" aria-label={`Move ${widget.title}`}
-          title={readOnly ? 'View only' : 'Drag or use arrow keys'} disabled={readOnly}
-          onPointerDown={begin} onPointerMove={move}
-          onPointerUp={drop} onPointerCancel={cancel} onLostPointerCapture={cancel}
-          onKeyDown={nudge}>⠿</button>
+        <div className="widget-actions">
+          <button type="button" className="drag-handle" aria-label={`Move ${widget.title}`}
+            title={readOnly ? 'View only' : 'Drag or use arrow keys'} disabled={readOnly}
+            onPointerDown={begin} onPointerMove={move}
+            onPointerUp={drop} onPointerCancel={cancel} onLostPointerCapture={cancel}
+            onKeyDown={nudge}>⠿</button>
+          {onDelete && (
+            <button type="button" className="widget-delete" aria-label={`Delete ${widget.title}`}
+              title={readOnly ? 'View only' : `Delete ${widget.title}`} disabled={readOnly}
+              onClick={() => { if (!readOnly) onDelete(widget.id) }}>×</button>
+          )}
+        </div>
       </header>
       <WidgetPreview type={widget.type} dataset={dataset} filter={widget.config.filter} />
       <p className="widget-filter">{widget.config.filter || 'All records'}</p>
@@ -84,7 +91,7 @@ function Widget({ widget, selected, dataset, readOnly, onSelect, onMove }) {
   )
 }
 
-export function Canvas({ widgets, dataset, selectedId, scroll, restoreToken = 0, readOnly, onSelect, onScroll, onMove }) {
+export function Canvas({ widgets, dataset, selectedId, scroll, restoreToken = 0, readOnly, onSelect, onScroll, onMove, onDelete }) {
   const viewport = useRef(null)
   const lastPosition = useRef({ x: scroll.x, y: scroll.y })
   const suppressScroll = useRef(false)
@@ -121,7 +128,7 @@ export function Canvas({ widgets, dataset, selectedId, scroll, restoreToken = 0,
           {!widgets.length && <p className="empty-canvas">Add a widget to start building your dashboard.</p>}
           {widgets.map(widget => (
             <Widget key={widget.id} widget={widget} dataset={dataset} selected={widget.id === selectedId}
-              readOnly={readOnly} onSelect={onSelect} onMove={onMove} />
+              readOnly={readOnly} onSelect={onSelect} onMove={onMove} onDelete={onDelete} />
           ))}
         </div>
       </div>

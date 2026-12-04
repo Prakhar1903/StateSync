@@ -25,7 +25,15 @@ export function buildRecoverySummary(session, currentDeviceId) {
   }
 }
 
-export function createRecoveryController({ session, getSession, setSession, dashboardId, deviceId }) {
+export function createRecoveryController({
+  session,
+  getSession,
+  setSession,
+  dashboardId,
+  deviceId,
+  recordResumeMarker,
+  recordStartFreshMarker,
+}) {
   let pendingRecovery = null
   const subscribers = new Set()
 
@@ -56,9 +64,10 @@ export function createRecoveryController({ session, getSession, setSession, dash
           draft: null,
           inProgress: true,
         },
-        { touchActivity: false },
+        { touchActivity: false, recordHistory: false },
       )
     }
+    recordResumeMarker?.(snapshot)
     notify()
     return snapshot
   }
@@ -77,8 +86,9 @@ export function createRecoveryController({ session, getSession, setSession, dash
         pendingAction: null,
         inProgress: false,
       },
-      { touchActivity: true },
+      { touchActivity: true, recordHistory: false },
     )
+    recordStartFreshMarker?.()
     notify()
   }
 

@@ -1,3 +1,5 @@
+import { transactForReplay } from './replay.js'
+
 export function fieldKey(widgetId, field) {
   return `${widgetId}:${field}`
 }
@@ -46,11 +48,13 @@ function isAncestor(ancestorId, targetId, parentMap) {
 export function detectConflicts(doc, currentDeviceId) {
   const editHistory = doc.getMap('editHistory')
   const resolutions = doc.getMap('conflictResolutions')
+  const activeWidgetIds = new Set(doc.getArray('widgets').toArray().map(w => w.get('id')))
 
-  // Group edits by widgetId:field
+  // Group edits by widgetId:field (skipping widgets that were deleted)
   const byField = new Map()
   for (const record of editHistory.values()) {
     if (!record || !record.editId || !record.widgetId || !record.field) continue
+    if (!activeWidgetIds.has(record.widgetId)) continue
     const key = fieldKey(record.widgetId, record.field)
     if (!byField.has(key)) byField.set(key, [])
     byField.get(key).push(record)
@@ -195,7 +199,7 @@ export function createConflictController({ doc, getDoc, onDocChange, deviceId, l
     const fieldVersions = activeDoc.getMap('fieldVersions')
     const editHistory = activeDoc.getMap('editHistory')
 
-    activeDoc.transact(() => {
+    const dashboardUpdate = transactForReplay(activeDoc, () => {
       if (widget) {
         if (conflict.field === 'title') {
           if (widget.get('title') !== chosenValue) widget.set('title', chosenValue)
@@ -235,11 +239,15 @@ export function createConflictController({ doc, getDoc, onDocChange, deviceId, l
     })
 
     logEvent('resolveConflict', {
+      dashboardUpdate,
       conflictId,
       widgetId: conflict.widgetId,
       field: conflict.field,
       choice,
       chosenValue,
+      resolutionEditId,
+      editIds: conflict.editIds,
+      clientId: activeDoc.clientID,
     })
     refresh()
     return true

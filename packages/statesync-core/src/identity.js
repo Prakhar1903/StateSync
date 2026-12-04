@@ -13,7 +13,11 @@ function memoryStorage() {
   }
 }
 
-export function createIdentityClient({ serverUrl, storage = globalThis.localStorage ?? memoryStorage() }) {
+export function createIdentityClient({
+  serverUrl,
+  storage = globalThis.localStorage ?? memoryStorage(),
+  fetchImpl = (...args) => globalThis.fetch(...args),
+}) {
   const httpOrigin = toHttpOrigin(serverUrl)
   const keyFor = userId => `statesync-auth:${userId}`
 
@@ -42,8 +46,8 @@ export function createIdentityClient({ serverUrl, storage = globalThis.localStor
     storage.removeItem(keyFor(userId))
   }
 
-  async function login(userId, signal) {
-    const response = await fetch(`${httpOrigin}/login`, {
+  async function login(userId, signal, customFetch = fetchImpl) {
+    const response = await customFetch(`${httpOrigin}/login`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ userId }),
@@ -59,8 +63,8 @@ export function createIdentityClient({ serverUrl, storage = globalThis.localStor
     return data
   }
 
-  async function fetchMe(token, signal) {
-    const response = await fetch(`${httpOrigin}/me`, {
+  async function fetchMe(token, signal, customFetch = fetchImpl) {
+    const response = await customFetch(`${httpOrigin}/me`, {
       method: 'GET',
       headers: { Authorization: `Bearer ${token}` },
       signal,
@@ -74,8 +78,8 @@ export function createIdentityClient({ serverUrl, storage = globalThis.localStor
     return data
   }
 
-  async function setRole(token, targetUserId, role, signal) {
-    const response = await fetch(`${httpOrigin}/admin/role`, {
+  async function setRole(token, targetUserId, role, signal, customFetch = fetchImpl) {
+    const response = await customFetch(`${httpOrigin}/admin/role`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -97,9 +101,9 @@ export function createIdentityClient({ serverUrl, storage = globalThis.localStor
     return data
   }
 
-  async function resolveAuth(userId, signal) {
+  async function resolveAuth(userId, signal, { online = true, fetchFn = fetchImpl } = {}) {
     const stored = getStoredAuth(userId)
-    const isOnline = typeof navigator === 'undefined' ? true : navigator.onLine
+    const isOnline = online && (typeof navigator?.onLine === 'boolean' ? navigator.onLine : true)
     if (!isOnline) {
       return stored
         ? { ...stored, verified: false, offline: true }
@@ -111,7 +115,7 @@ export function createIdentityClient({ serverUrl, storage = globalThis.localStor
       let me
       if (token) {
         try {
-          me = await fetchMe(token, signal)
+          me = await fetchMe(token, signal, fetchFn)
         } catch (error) {
           if (error.status !== 401) throw error
           clearStoredAuth(userId)
@@ -119,9 +123,9 @@ export function createIdentityClient({ serverUrl, storage = globalThis.localStor
         }
       }
       if (!token) {
-        const loggedIn = await login(userId, signal)
+        const loggedIn = await login(userId, signal, fetchFn)
         token = loggedIn.token
-        me = await fetchMe(token, signal)
+        me = await fetchMe(token, signal, fetchFn)
       }
       const next = { ...me, token }
       setStoredAuth(userId, next)
@@ -134,6 +138,42 @@ export function createIdentityClient({ serverUrl, storage = globalThis.localStor
     }
   }
 
+  async function createHandoffCode(token, { dashboardId, deviceId } = {}, signal, customFetch = fetchImpl) {
+    const response = await customFetch(`${httpOrigin}/handoff`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({ dashboardId, deviceId }),
+      signal,
+    })
+    const data = await response.json().catch(() => ({}))
+    if (!response.ok) {
+      const err = new Error(data.error || `Handoff failed (${response.status})`)
+      err.status = response.status
+      throw err
+    }
+    return data
+  }
+
+  async function redeemHandoffCode(code, signal, customFetch = fetchImpl) {
+    const response = await customFetch(`${httpOrigin}/handoff/redeem`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ code }),
+      signal,
+    })
+    const data = await response.json().catch(() => ({}))
+    if (!response.ok) {
+      const err = new Error(data.error || `Handoff redemption failed (${response.status})`)
+      err.status = response.status
+      throw err
+    }
+    setStoredAuth(data.userId, data)
+    return data
+  }
+
   return {
     httpOrigin,
     getStoredAuth,
@@ -143,5 +183,7 @@ export function createIdentityClient({ serverUrl, storage = globalThis.localStor
     fetchMe,
     setRole,
     resolveAuth,
+    createHandoffCode,
+    redeemHandoffCode,
   }
 }

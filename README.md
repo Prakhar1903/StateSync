@@ -1,66 +1,89 @@
-# StateSync · Phase 2
+# StateSync · Phase 3
 
-StateSync implements the SNH-WD-01 dashboard builder with server-issued identity, enforced room permissions across HTTP and WebSocket transports, cross-device and crash session recovery, field-level conflict detection and resolution, an inspectable action outbox, and offline role-downgrade reconciliation.
+StateSync implements the SNH-WD-01 dashboard builder with Yjs durable sync, server-issued identity and room permissions, cross-device and crash session recovery, field conflict resolution, inspectable outbox actions, deterministic replay, network simulation, live sync/recovery metrics, seeded durable stress testing, and single-use QR device handoff.
 
 ## Run the app
 
 Use Node.js 20.19+ with npm.
+
+### Split development / preview mode
 
 ```bash
 npm ci
 npm run dev
 ```
 
-Open [the development dashboard](http://localhost:5173). The sync server listens on port 1234. To verify offline reload and crash recovery, stop development and run the production build:
+Open [the development dashboard](http://localhost:5173) (or add `?demo=1` for the demo toolbar). The sync server listens on port `1234`.
+
+To run the production preview with Workbox service-worker precaching:
 
 ```bash
 npm run build
 npm run server
 ```
 
-In a separate terminal, from the same directory:
+In a separate terminal:
 
 ```bash
 npm run preview
 ```
 
-Open [the production preview](http://localhost:4173). Load it once online and wait until `navigator.serviceWorker.controller` is truthy in the browser's developer console. Subsequent offline reloads can use the Workbox precache.
+Open [the production preview](http://localhost:4173/?demo=1). Wait until `navigator.serviceWorker.controller` is truthy before testing offline reload or tab crash recovery.
 
-Set `STATESYNC_DATA_DIR` before starting the server to use a separate data directory.
+### Same-origin demo (`npm run demo`)
 
-## Identity and permissions
+Build and serve the dashboard, HTTP API, and WebSockets from a single origin on `PORT` (default `1234`):
 
-On first startup, the server seeds `users.json` in `STATESYNC_DATA_DIR` (default `server/data/`) with `alice` (`editor`), `bob` (`viewer`), and `carol` (`admin`), plus a persistent HMAC secret (`auth-secret`):
+```bash
+STATESYNC_DATA_DIR=/tmp/statesync-demo npm run demo
+```
 
-- `POST /login` issues an HMAC-SHA256 signed `{ userId, issuedAt }` token.
-- `GET /me` authenticates the bearer token and resolves the user's current role from `users.json` (returning the user list when `carol` is verified as `admin`).
-- `POST /admin/role` allows a verified `admin` to update another user's role; changes are serialized and persisted atomically to `users.json` before returning `200`, and `session:<userId>` is synced.
-- `POST /durable/<room>` and WebSocket upgrades share a single room-access policy (`canAccessRoom` / `auth.authorizeRoom`):
-  - `session:<ownerId>`: read and write permitted only when `userId === ownerId`.
-  - `dashboard:<id>` and `log:<id>`: read and awareness permitted for all authenticated users; writes require `editor` or `admin` evaluated against the live users map on every request and incoming WebSocket `SyncStep2` / `Update` frame.
-- Viewers see a **View only** badge with shared mutation controls disabled, while navigation, widget selection, and canvas scrolling stay usable in the viewer's own session without enqueuing shared-log writes.
+Open `http://localhost:1234/?demo=1`. HTTP and WebSocket URLs are automatically derived from `location.origin` (`http:`/`ws:` or `https:`/`wss:`).
 
-## Demonstrated flows
+### Protected HTTPS tunnel setup
 
-1. **Multi-device Alice & Resume banner**: Sign in as Alice on two browser profiles (distinct `statesync-device` IDs). Edit both widget title and filter (persisted independently with `draftFocus` and 300 ms outbound debounce), scroll the canvas, and wait for **0 pending**. Opening a second profile displays the **Resume** banner with the remote device label, step, and unsaved change count (`2 unsaved changes`); clicking **Resume** restores the step, selected widget, canvas scroll after mount, draft text, and focused field without creating new user-action events. **Start fresh** clears recovery state, drafts, and pending Publish progress while preserving the shared dashboard and committed outbox edits across reloads.
-2. **Three-checkpoint Publish**: Publish tracks an attempt ID through `validate → snapshot → confirm` in `session:<userId>` `pendingAction`. Interrupting after `validate` syncs `nextStep: "snapshot"`, allowing another device to resume directly at **Create snapshot** without repeating validation.
-3. **Crash recovery (production preview with Service Worker)**: Force-closing Alice's tab during typing (tested both 40 ms and 0 ms after the final keystroke inside the 300 ms debounce window across 6 trials) recovered the full draft text (`0` lost characters), selected widget, step, and scroll via `y-indexeddb` and the strict-durability `statesync-outbox`.
-4. **Concurrent field conflicts (`ConflictPanel`)**: Two offline devices editing the same widget field (`title` or `filter`) converge on a single stable `conflictId` upon reconnect, displaying **This device**, **Other device**, and **Merged result** (actual Yjs value). All three resolution choices (**Use this device**, **Use other device**, **Keep merged**) persist a synced resolution record and close the card on both devices. Sequential edits, position moves, retries, and edits to different fields produce zero conflict cards.
-5. **Inspectable pending actions & durable receipts**: Clicking the pending pill opens the **Pending actions** inspector showing one row per user action (`actionId`, description, timestamp, linked event-log entry, and durable batch counts across rooms). Dropping a `204` response after server persistence triggers an idempotent retry using `X-StateSync-Action-Ids` and clears the row once without duplicating widgets or log events.
-6. **Offline role downgrade & cold offline reload**: On reconnect, uploads pause until `GET /me` resolves. If Alice was downgraded to `viewer`, shared writes are locked before leaving the browser, outstanding actions are reconciled against `GET /durable/receipts`, unpersisted proposals are saved to the persistent **Not applied** list (surviving reloads), and shared rooms reset from server-confirmed state while retaining Alice's permitted session view. On a cold offline reload, Alice restores her view and drafts in read-only mode until `GET /me` succeeds online.
+When exposing the same-origin demo to a physical phone over the internet, isolate demo state and gate access before starting the server:
+
+1. Use an isolated data directory so your local demo data stays separate:
+   ```bash
+   export STATESYNC_DATA_DIR=/tmp/statesync-tunnel-demo
+   export STATESYNC_ACCESS_KEY="<strong-random-gate-key>"
+   ```
+2. Keep the seeded passwordless `POST /login` behind an access gate:
+   - Setting `STATESYNC_ACCESS_KEY` requires callers of `POST /login` to supply matching `accessKey` or `X-Demo-Gate`.
+   - In addition, place the server behind an authenticated HTTPS reverse proxy or tunnel (for example Cloudflare Tunnel with Cloudflare Access, Tailscale Funnel/Serve, or Caddy/Nginx with TLS + Basic/OIDC auth) forwarding HTTP and WebSocket upgrades (`Connection: Upgrade`) to `http://127.0.0.1:1234`.
+3. Start the server with `npm run demo` and open `https://<your-protected-tunnel-host>/?demo=1`. Use **Continue on another device** to generate a single-use, 2-minute QR code for your phone.
+
+## Phase 3 Demo Tools (`?demo=1`)
+
+- **Replay**: Versioned event schema (`schemaVersion: 3`) with a pure replay reducer (`packages/statesync-core/src/replay.js`). Pre-existing Phase 1/2 dashboards automatically receive a starting checkpoint in `log:<dashboardId>` (`replayMeta`) with older history labeled incomplete; new dashboards start cleanly from frame 0. Shared history records `chooseDataset`, `addWidget`, `moveWidget`, `editWidget`, `deleteWidget`, and `resolveConflict` using server-assigned `committedSeq` ordering and client timestamps. The replay canvas applies recorded dashboard updates to an isolated Yjs document to preserve the original merge behavior; private `session:<userId>` history (`sessionHistory`) records per-device step, selection, scroll, drafts, focus, `resume` markers, and effective network transitions.
+- **Network simulation**: Switch between **Online**, **Offline**, **Slow** (configurable delay and jitter applied to both sends and responses across WebSockets and HTTP), and seeded **Flaky** (3–8 s intervals). Shows a **Simulated** badge whenever active; real browser disconnects take precedence over simulated Online.
+- **Metrics**: Tracks unsimulated **Server RTT** (`GET /ping`) over a rolling 60-second window (latest, avg, p95, sparkline), socket catch-up, durable queue drain, offline duration, unique offline actions queued/acknowledged, remote document updates applied, conflicts detected/resolved, Resume-to-render latency, and the latest completed stress report (`GET /stress-report`), with JSON export and Reset.
+- **QR Handoff**: **Continue on another device** waits for the source session's durable HTTP `204` acknowledgement before issuing a single-use, 192-bit user-bound code (`POST /handoff`, 2-minute TTL) and showing **Ready to scan**. Redeeming on the receiving device runs `POST /handoff/redeem` atomically before normal login, strips `?handoff=` from the URL, keeps the receiver's own `statesync-device` ID, and enters the **Resume** banner flow.
 
 ## Verification
 
-Run the automated test suite and production build:
+Run the automated unit/integration test suite and production build:
 
 ```bash
 node --test --test-force-exit tests/*.test.mjs
 npm run build
 ```
 
+Run the seeded durable stress test (defaults to `--seed 1 --cycles 100`):
+
+```bash
+npm run test:stress -- --seed 101 --cycles 100
+npm run test:stress -- --seed 202 --cycles 100
+npm run test:stress -- --seed 303 --cycles 100
+```
+
+Each stress run drives 3 isolated editor clients through seeded add, edit, move, and delete operations across offline/online cycles plus injected dropped `204` acknowledgements, reconciles every issued `actionId` against server receipts, verifies convergence against a fresh client and replay reducer, and writes `server/stress-report.json`.
+
 ## Workspace
 
-- `packages/statesync-core`: React-free Yjs state engine, identity client, outbox/receipt reconciliation, recovery controller, and conflict detector.
-- `apps/dashboard`: Four-step React dashboard, `ResumeBanner`, `ConflictPanel`, `PendingPanel`, `NotAppliedPanel`, and Workbox PWA shell.
-- `server`: Authenticated Yjs WebSocket rooms, durable-write endpoint with `receipts.json`, and `users.json` role management.
-- `tests`: Automated Node tests (`stage1-identity.test.mjs` through `stage7-downgrade.test.mjs`).
+- `packages/statesync-core`: React-free state engine (`documentState`, `sessionState`, `eventLog`, `conflicts`, `recovery`, `publishState`, `replay`, `networkSim`, `metrics`, `provider`, `identity`, `outbox`).
+- `apps/dashboard`: React dashboard, Workbox PWA shell, and `?demo=1` toolbar (`ReplayPanel`, `NetworkPanel`, `MetricsPanel`, `HandoffPanel`).
+- `server`: Auth, permissions, durable storage (`store.js`), replay checkpoints/`commitMeta`, `/ping`, `/stress-report`, `/handoff`, and static demo serving.
+- `scripts/stress.mjs`: Seeded durable stress runner (`npm run test:stress`).
+- `tests`: Automated Node tests (`stage1`–`stage7` and `p3-stage1`–`p3-stage5`).

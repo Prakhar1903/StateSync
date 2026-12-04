@@ -1,5 +1,6 @@
 import * as Y from 'yjs'
 import { fieldKey } from './conflicts.js'
+import { transactForReplay } from './replay.js'
 
 export const widgetTypes = ['kpi', 'chart', 'table']
 
@@ -14,6 +15,7 @@ export function createDocumentState(doc, logEvent, canEdit = () => true, deviceI
   const fieldVersions = doc.getMap('fieldVersions')
   const editHistory = doc.getMap('editHistory')
   const find = id => widgets.toArray().find(widget => widget.get('id') === id)
+  const findIndex = id => widgets.toArray().findIndex(widget => widget.get('id') === id)
 
   return {
     read() {
@@ -21,9 +23,23 @@ export function createDocumentState(doc, logEvent, canEdit = () => true, deviceI
     },
     chooseDataset(dataset) {
       if (!canEdit()) return false
-      doc.transact(() => {
+      if (meta.get('dataset') === dataset && meta.has('name')) return true
+      const key = '__meta__:dataset'
+      const observed = fieldVersions.get(key)
+      const baseEditId = observed?.editId ?? null
+      const editId = createId()
+      const now = Date.now()
+      const dashboardUpdate = transactForReplay(doc, () => {
         if (!meta.has('name')) meta.set('name', 'Dashboard studio')
         if (meta.get('dataset') !== dataset) meta.set('dataset', dataset)
+        fieldVersions.set(key, { editId, deviceId, value: dataset, t: now })
+      })
+      logEvent('chooseDataset', {
+        dataset,
+        dashboardUpdate,
+        editId,
+        baseEditId,
+        clientId: doc.clientID,
       })
       return true
     },
@@ -36,22 +52,28 @@ export function createDocumentState(doc, logEvent, canEdit = () => true, deviceI
       const title = { kpi: 'Key metric', chart: 'Trend chart', table: 'Data table' }[type]
       const x = 32 + (offset % 4) * 300
       const y = 32 + Math.floor(offset / 4) * 172
-      doc.transact(() => {
+      const dashboardUpdate = transactForReplay(doc, () => {
         if (!meta.has('name')) meta.set('name', 'Dashboard studio')
         widgets.push([new Y.Map(Object.entries({ id, type, title, config, x, y }))])
       })
-      logEvent('addWidget', { id, type, title, x, y })
+      logEvent('addWidget', { id, type, title, filter: '', x, y, dashboardUpdate })
       return id
     },
     moveWidget(id, x, y) {
       if (!canEdit()) return false
       const widget = find(id)
       if (!widget || (widget.get('x') === x && widget.get('y') === y)) return false
-      doc.transact(() => {
+      const key = `__move__:${id}`
+      const observed = fieldVersions.get(key)
+      const baseMoveId = observed?.editId ?? null
+      const moveId = createId()
+      const now = Date.now()
+      const dashboardUpdate = transactForReplay(doc, () => {
         widget.set('x', x)
         widget.set('y', y)
+        fieldVersions.set(key, { editId: moveId, deviceId, x, y, t: now })
       })
-      logEvent('moveWidget', { id, x, y })
+      logEvent('moveWidget', { id, x, y, moveId, baseMoveId, clientId: doc.clientID, dashboardUpdate })
       return true
     },
     editWidget(id, fields) {
@@ -63,7 +85,7 @@ export function createDocumentState(doc, logEvent, canEdit = () => true, deviceI
       const editMetadata = []
       const now = Date.now()
 
-      doc.transact(() => {
+      const dashboardUpdate = transactForReplay(doc, () => {
         if ('title' in fields && widget.get('title') !== fields.title) {
           const key = fieldKey(id, 'title')
           const observed = fieldVersions.get(key)
@@ -77,6 +99,7 @@ export function createDocumentState(doc, logEvent, canEdit = () => true, deviceI
             widgetId: id,
             field: 'title',
             deviceId,
+            clientId: doc.clientID,
             proposedValue: fields.title,
             baseEditId,
             baseValue,
@@ -99,6 +122,7 @@ export function createDocumentState(doc, logEvent, canEdit = () => true, deviceI
             widgetId: id,
             field: 'filter',
             deviceId,
+            clientId: doc.clientID,
             proposedValue: fields.filter,
             baseEditId,
             baseValue,
@@ -110,8 +134,18 @@ export function createDocumentState(doc, logEvent, canEdit = () => true, deviceI
         }
       })
       if (Object.keys(changed).length) {
-        logEvent('editWidget', { id, ...changed, edits: editMetadata })
+        logEvent('editWidget', { id, ...changed, clientId: doc.clientID, edits: editMetadata, dashboardUpdate })
       }
+      return true
+    },
+    deleteWidget(id) {
+      if (!canEdit()) return false
+      const index = findIndex(id)
+      if (index === -1) return false
+      const dashboardUpdate = transactForReplay(doc, () => {
+        widgets.delete(index, 1)
+      })
+      logEvent('deleteWidget', { id, dashboardUpdate })
       return true
     },
   }
