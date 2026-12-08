@@ -67,6 +67,20 @@ try {
   await frame(dashboard, 'replay', 2)
   await button(dashboard, 'Close Replay').click()
 
+  await dashboard.getByRole('navigation', { name: 'Builder steps' }).getByRole('button', { name: /Configure/ }).click()
+  await dashboard.getByLabel('Title', { exact: true }).fill('Draft over QR handoff')
+  await dashboard.getByRole('tab', { name: 'QR Handoff' }).click()
+  const handoff = dashboard.getByRole('region', { name: 'Device handoff' })
+  await button(handoff, 'Continue on another device').click()
+  await handoff.getByText('Ready to scan', { exact: true }).waitFor()
+  const destination = await handoff.getByLabel('Handoff URL').inputValue()
+  const handoffTarget = await receiver.newPage()
+  await handoffTarget.goto(destination)
+  await button(handoffTarget, 'Resume').click({ timeout: 10000 })
+  assert.equal(await handoffTarget.getByLabel('Title', { exact: true }).inputValue(), 'Draft over QR handoff')
+  assert.equal(new URL(handoffTarget.url()).searchParams.has('handoff'), false)
+  await handoffTarget.close()
+
   await dashboard.getByRole('link', { name: 'Loan Application', exact: true }).click()
   const source = dashboard
   await synced(source)

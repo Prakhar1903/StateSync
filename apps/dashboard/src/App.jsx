@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { createIdentityClient, createStateSync } from 'statesync'
+import { createIdentityClient, createStateSync, getDeviceId } from 'statesync'
 import {
   ConflictPanel,
   ResumeBanner,

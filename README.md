@@ -4,7 +4,7 @@ Offline-first workspace synchronization, cross-device session recovery, concurre
 
 Local-first collaboration fails users when reloads drop half-typed drafts, offline edits silently overwrite teammates without explanation, or session/navigation state collides across devices and apps. StateSync fixes this with a React-free Yjs + IndexedDB outbox core engine that persists every permitted action durably with HTTP `204` receipts while keeping each user's navigation, scroll, and opt-in draft state cleanly recoverable across devices and reloads.
 
-## Demo Walkthroughs (20s GIF Placeholders)
+## Demo Walkthroughs
 
 The clips below show real runs in isolated Chromium profiles.
 
