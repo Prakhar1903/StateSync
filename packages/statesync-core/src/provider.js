@@ -11,11 +11,27 @@ import { draftOrigin } from './sessionState.js'
 const draftDelay = 300
 const retryDelay = 1000
 
-export function connectRooms({ rooms, serverUrl, userId, dashboardId, deviceId, identity, createActionId }) {
+export function connectRooms({
+  rooms,
+  serverUrl,
+  userId,
+  dashboardId,
+  appId = 'dashboard',
+  outboxScope = null,
+  cachePrefix = null,
+  sessionRoomName = null,
+  deviceId,
+  identity,
+  createActionId,
+}) {
   const pending = new Set()
   const actionsById = new Map()
   const rejectedActionIds = new Set()
-  const scope = JSON.stringify([userId, dashboardId])
+  const scope = outboxScope || JSON.stringify([userId, dashboardId])
+  const epochKey = JSON.stringify(["statesync-demo-epoch", identity.httpOrigin, scope])
+  const effectiveCachePrefix = cachePrefix || userId
+  const effectiveSessionRoom = sessionRoomName || rooms[1]?.[0] || `session:${userId}`
+  const isSharedWorkspace = isSharedRoom(rooms[0]?.[0] || '')
   const abort = new AbortController()
   const identitySubscribers = new Set()
   const rejectedSubscribers = new Set()
@@ -68,7 +84,9 @@ export function connectRooms({ rooms, serverUrl, userId, dashboardId, deviceId, 
   function canEdit() {
     const role = currentIdentity?.role
     const roleVerified = isEffectiveOnline() ? currentIdentity?.verified : hasVerifiedOnline
-    return (role === 'editor' || role === 'admin') && Boolean(roleVerified)
+    if (!roleVerified) return false
+    if (!isSharedWorkspace) return currentIdentity?.userId === userId
+    return role === 'editor' || role === 'admin'
   }
 
   function notifyIdentity() {
@@ -134,7 +152,7 @@ export function connectRooms({ rooms, serverUrl, userId, dashboardId, deviceId, 
   const SimulatedWS = sim.createWebSocketClass(globalThis.WebSocket)
 
   const connections = rooms.map(([name, doc]) => {
-    const cache = new IndexeddbPersistence(`${userId}:${name}`, doc)
+    const cache = new IndexeddbPersistence(`${effectiveCachePrefix}:${name}`, doc)
     // WebSocket replicas only receive server state. Browser edits go through the
     // durable outbox, so y-websocket cannot transmit a draft before its deadline.
     const replica = new Y.Doc()
@@ -151,7 +169,8 @@ export function connectRooms({ rooms, serverUrl, userId, dashboardId, deviceId, 
     const roomObj = { name, doc, cache, replica, provider, draftUntil: 0, onUpdate: null, onSync: null }
     replica.on('update', update => {
       Y.applyUpdate(roomObj.doc, update, provider)
-      if (readyResolved && roomObj.name.startsWith('dashboard:') && update.length > 2) {
+      const isPrimaryDocRoom = roomObj === connections[0]
+      if (readyResolved && isPrimaryDocRoom && update.length > 2) {
         metrics.recordRemoteDocUpdate()
       }
     })
@@ -222,15 +241,15 @@ export function connectRooms({ rooms, serverUrl, userId, dashboardId, deviceId, 
   }
 
   async function resetSharedRoomsFromServer() {
-    const sharedRooms = connections.filter(room => isSharedRoom(room.name))
-    for (const room of sharedRooms) {
+    const targetRooms = connections.filter(room => isSharedRoom(room.name))
+    for (const room of targetRooms) {
       room.doc.off('update', room.onUpdate)
       await room.cache.clearData()
       if (destroyed) return
       const freshDoc = new Y.Doc({ guid: room.name })
       room.doc.destroy()
       room.doc = freshDoc
-      room.cache = new IndexeddbPersistence(`${userId}:${room.name}`, freshDoc)
+      room.cache = new IndexeddbPersistence(`${effectiveCachePrefix}:${room.name}`, freshDoc)
       await room.cache.whenSynced
       if (destroyed) return
       const serverState = Y.encodeStateAsUpdate(room.replica)
@@ -517,6 +536,22 @@ export function connectRooms({ rooms, serverUrl, userId, dashboardId, deviceId, 
       return currentIdentity
     }
 
+    if (auth.epoch && localStorage.getItem(epochKey) !== auth.epoch) {
+      try {
+        await Promise.all([...pending].map(batch => batch.saved))
+        await outbox.remove([...pending])
+        await outbox.removeActions([...actionsById.keys()])
+        await outbox.clearRejected(rejectedItems.map(item => item.id))
+        await Promise.all(connections.map(room => room.cache.clearData()))
+        localStorage.setItem(epochKey, auth.epoch)
+        // Restart every subscriber with fresh session and replica documents.
+        window.location.reload()
+      } catch (error) {
+        throw new Error('Could not clear previous demo data', { cause: error })
+      }
+      return currentIdentity
+    }
+
     uploadsPaused = false
     applyAuthToProviders(auth)
     network.notify()
@@ -589,8 +624,7 @@ export function connectRooms({ rooms, serverUrl, userId, dashboardId, deviceId, 
   })
 
   function hasPendingSession() {
-    const sessionRoomName = `session:${userId}`
-    return [...pending].some(batch => batch.room === sessionRoomName)
+    return [...pending].some(batch => batch.room === effectiveSessionRoom)
   }
 
   async function waitForSessionAck(timeoutMs = 15000) {
@@ -639,7 +673,7 @@ export function connectRooms({ rooms, serverUrl, userId, dashboardId, deviceId, 
     }
     return identity.createHandoffCode(
       currentIdentity.token,
-      { dashboardId, deviceId },
+      { appId, dashboardId, deviceId },
       abort.signal,
       sim.simulatedFetch,
     )

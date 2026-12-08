@@ -234,3 +234,5 @@ dialog::backdrop { background: #121a2b80; overflow: hidden; overscroll-behavior:
   .editor { grid-template-columns: minmax(0, 1fr); }
   .top-bar { flex-wrap: wrap; min-height: auto; padding-block: 10px; }
 }
+
+.demo-app-link { color: inherit; font-weight: 600; text-underline-offset: 0.2em; }

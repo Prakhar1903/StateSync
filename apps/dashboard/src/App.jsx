@@ -1,23 +1,25 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { createIdentityClient, createStateSync, getDeviceId } from '@statesync/core'
-import { useConflicts } from './hooks/useConflicts.js'
-import { useDocument } from './hooks/useDocument.js'
-import { useIdentity } from './hooks/useIdentity.js'
-import { useMetrics } from './hooks/useMetrics.js'
-import { useNetworkSim } from './hooks/useNetworkSim.js'
-import { useRecovery } from './hooks/useRecovery.js'
-import { useRejected } from './hooks/useRejected.js'
-import { useReplay } from './hooks/useReplay.js'
-import { useSession } from './hooks/useSession.js'
-import { useNetworkStatus } from './hooks/useNetworkStatus.js'
-import { ConflictPanel } from './components/ConflictPanel.jsx'
+import { createIdentityClient, createStateSync } from 'statesync'
+import {
+  ConflictPanel,
+  ResumeBanner,
+  StatusBar,
+  useConflicts,
+  useDocument,
+  useIdentity,
+  useMetrics,
+  useNetworkSim,
+  useNetworkStatus,
+  useRecovery,
+  useRejected,
+  useReplay,
+  useSession,
+} from 'statesync/react'
 import { DemoToolbar } from './components/DemoToolbar.jsx'
 import { HandoffView } from './components/HandoffPanel.jsx'
 import { LoginStub } from './components/LoginStub.jsx'
 import { NotAppliedPanel } from './components/NotAppliedPanel.jsx'
 import { PendingPanel } from './components/PendingPanel.jsx'
-import { ResumeBanner } from './components/ResumeBanner.jsx'
-import { StatusBar } from './components/StatusBar.jsx'
 import { Stepper, stepNames } from './components/Stepper.jsx'
 import { Canvas } from './components/Canvas.jsx'
 import { ChooseData } from './steps/ChooseData.jsx'
@@ -92,9 +94,7 @@ function Builder({ engine, userId, onUserChange }) {
   const effectiveRole = identity?.role || session.role
   const selected = displayedDashboard.widgets.find(widget => widget.id === selectedWidgetId)
 
-  function handleResume() {
-    engine.markResumeStart()
-    const restored = engine.resumeRecovery()
+  function handleResume(restored) {
     if (restored) {
       setRestoreToken(token => token + 1)
       setRestoreFocus(Boolean(restored.draftFocus))
@@ -110,7 +110,7 @@ function Builder({ engine, userId, onUserChange }) {
   }, [restoreToken, engine])
 
   function handleStartFresh() {
-    engine.startFresh()
+    // Handled via <ResumeBanner stateSync={engine} />
   }
 
   function changeStep(step) {
@@ -281,13 +281,11 @@ function Builder({ engine, userId, onUserChange }) {
       <main>
         <header className="top-bar">
           <span>Workspace <span aria-hidden="true">/</span> Dashboard studio</span>
+          {demoEnabled && <a className="demo-app-link" href="/loan/?demo=1">Loan Application</a>}
           <StatusBar
-            {...status}
+            stateSync={engine}
             pendingOpen={pendingOpen}
             onTogglePending={() => setPendingOpen(open => !open)}
-            role={effectiveRole}
-            canEdit={canEdit}
-            conflictCount={conflicts.length}
           />
         </header>
         <div className="workspace">
@@ -328,8 +326,8 @@ function Builder({ engine, userId, onUserChange }) {
             onClose={() => setPendingOpen(false)}
           />
           {!replayActive && <NotAppliedPanel items={rejected} onDismiss={engine.dismissRejected} />}
-          {!replayActive && <ResumeBanner recovery={recovery} onResume={handleResume} onStartFresh={handleStartFresh} />}
-          {!replayActive && <ConflictPanel conflicts={conflicts} readOnly={readOnly} onResolve={resolveConflict} />}
+          {!replayActive && <ResumeBanner stateSync={engine} stepNames={stepNames} onResume={handleResume} onStartFresh={handleStartFresh} />}
+          {!replayActive && <ConflictPanel stateSync={engine} readOnly={readOnly} onResolve={resolveConflict} />}
           <div className="heading">
             <div>
               <h1>{displayedDashboard.meta.name || 'Dashboard studio'}</h1>
@@ -385,7 +383,7 @@ function Connection({ userId, identity, handoffError, onUserChange }) {
     let active = true
     let connection
     try {
-      connection = createStateSync({ userId, dashboardId, serverUrl, identity })
+      connection = createStateSync({ appId: 'dashboard', docId: dashboardId, userId, serverUrl, identity })
       connection.ready.then(() => {
         if (active) setEngine(connection)
       }, error => {

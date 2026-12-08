@@ -105,7 +105,7 @@ export function createStore(directory, authStore) {
           Y.applyUpdate(doc, update, restored)
         }
         snapshot = next
-        if (name.startsWith('log:')) {
+        if (name.startsWith('log:') || (name.startsWith('private:') && name.includes('-log.'))) {
           const stampUpdate = stampLogCommits()
           if (stampUpdate && stampUpdate.length > 2) {
             next = Y.mergeUpdates([next, stampUpdate])
@@ -136,7 +136,8 @@ export function createStore(directory, authStore) {
     }
 
     if (name.startsWith('session:')) {
-      const userId = name.slice('session:'.length)
+      const target = name.slice('session:'.length)
+      const userId = target.includes('.') ? target.slice(target.lastIndexOf('.') + 1) : target
       const role = authStore ? authStore.roleFor(userId) : 'viewer'
       await setSessionRole(role)
     }
@@ -215,6 +216,12 @@ export function createStore(directory, authStore) {
     async syncSessionRole(userId, role) {
       const room = await openRaw(`session:${userId}`)
       if (room.setSessionRole) await room.setSessionRole(role)
+      for (const [roomName, roomPromise] of rooms.entries()) {
+        if (roomName.startsWith('session:') && roomName.endsWith(`.${userId}`)) {
+          const scopedRoom = await roomPromise
+          if (scopedRoom.setSessionRole) await scopedRoom.setSessionRole(role)
+        }
+      }
     },
     async getReceipts(actionIds, userId) {
       const all = await ensureReceipts()

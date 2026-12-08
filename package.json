@@ -1,5 +1,5 @@
 {
-  "name": "statesync",
+  "name": "statesync-workspace",
   "version": "0.1.0",
   "private": true,
   "type": "module",
@@ -12,14 +12,18 @@
     "node": ">=20.19.0"
   },
   "scripts": {
-    "dev": "concurrently --kill-others --names sync,dashboard \"npm run start -w @statesync/server\" \"npm run dev -w @statesync/dashboard\"",
-    "build": "npm run build -w @statesync/dashboard",
+    "dev": "concurrently --kill-others --names sync,dashboard,loan \"npm run start -w @statesync/server -- --demo-data\" \"npm run dev -w @statesync/dashboard\" \"npm run dev -w @statesync/application-form\"",
+    "build": "npm run build -w @statesync/dashboard && npm run build -w @statesync/application-form",
     "preview": "npm run preview -w @statesync/dashboard",
     "server": "npm run start -w @statesync/server",
     "demo": "npm run build && node server/src/index.js --demo",
-    "test:stress": "node scripts/stress.mjs"
+    "seed": "node scripts/seed.mjs",
+    "demo:reset": "node scripts/seed.mjs --reset",
+    "test:stress": "node scripts/stress.mjs",
+    "test:browser": "node tests/demo-browser.mjs"
   },
   "devDependencies": {
-    "concurrently": "9.2.5"
+    "concurrently": "9.2.5",
+    "playwright": "1.58.2"
   }
 }

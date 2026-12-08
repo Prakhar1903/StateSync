@@ -152,10 +152,17 @@ export function canAccessRoom(user, room, mode) {
   if (colon === -1) return { allowed: false, reason: 'Invalid room' }
   const kind = room.slice(0, colon)
   const target = room.slice(colon + 1)
+  const owner = target.includes('.') ? target.slice(target.lastIndexOf('.') + 1) : target
 
-  if (kind === 'session') {
-    if (user.userId !== target) {
-      return { allowed: false, reason: 'Session ownership mismatch' }
+  if (kind === 'session' || kind === 'private') {
+    if (user.userId !== owner) {
+      return {
+        allowed: false,
+        reason: kind === 'session' ? 'Session ownership mismatch' : 'Private room ownership mismatch',
+      }
+    }
+    if (mode !== 'read' && mode !== 'write') {
+      return { allowed: false, reason: 'Invalid access mode' }
     }
     return { allowed: true }
   }

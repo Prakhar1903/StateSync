@@ -3,6 +3,11 @@ import react from '@vitejs/plugin-react'
 import { VitePWA } from 'vite-plugin-pwa'
 
 export default defineConfig({
+  server: {
+    proxy: {
+      '/loan': 'http://localhost:5174',
+    },
+  },
   plugins: [
     react(),
     VitePWA({
@@ -14,7 +19,10 @@ export default defineConfig({
         background_color: '#f4f6fa',
         display: 'standalone',
       },
-      workbox: { navigateFallback: 'index.html' },
+      workbox: {
+        navigateFallback: 'index.html',
+        navigateFallbackDenylist: [/^\/loan(\/|$)/],
+      },
     }),
   ],
 })

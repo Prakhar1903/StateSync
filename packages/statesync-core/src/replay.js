@@ -24,6 +24,7 @@ function cloneState(state) {
       ...w,
       config: { ...(w.config || {}) },
     })),
+    fields: { ...(state?.fields || {}) },
     _versions: {
       dataset: state?._versions?.dataset ? { ...state._versions.dataset } : null,
       fields: new Map(state?._versions?.fields || []),
@@ -81,6 +82,7 @@ export function createEmptyDashboardState(initial = null) {
   return cloneState({
     meta: initial?.meta || {},
     widgets: initial?.widgets || [],
+    fields: initial?.fields || {},
   })
 }
 
@@ -181,9 +183,41 @@ export function reduceSharedEvent(prevState, event) {
     return { state: next, conflict: false }
   }
 
+  if (op === 'editField') {
+    const targetId = payload.targetId || payload.widgetId || 'fields'
+    const edits = Array.isArray(payload.edits) && payload.edits.length
+      ? payload.edits
+      : [{
+          field: payload.field,
+          proposedValue: payload.value,
+          editId: payload.editId || event.id || `fld-${event.committedSeq || event.t}`,
+          baseEditId: payload.baseEditId ?? null,
+          clientId: payload.clientId ?? 0,
+        }]
+    for (const edit of edits) {
+      if (!edit?.field) continue
+      const fKey = `${targetId}:${edit.field}`
+      const version = {
+        editId: edit.editId,
+        baseEditId: edit.baseEditId ?? null,
+        clientId: edit.clientId ?? payload.clientId ?? 0,
+      }
+      addAncestor(ancestors, version.editId, [version.baseEditId])
+      const prevVer = next._versions.fields.get(fKey)
+      const { apply, concurrent } = shouldLwwApply(ancestors, prevVer, version)
+      if (concurrent) detectedConflict = true
+      if (apply) {
+        next.fields[fKey] = edit.proposedValue
+        next._versions.fields.set(fKey, version)
+      }
+    }
+    return { state: next, conflict: detectedConflict }
+  }
+
   if (op === 'resolveConflict') {
-    const widget = next.widgets.find(w => w.id === payload.widgetId)
-    const fKey = `${payload.widgetId}:${payload.field}`
+    const targetId = payload.targetId || payload.widgetId
+    const widget = next.widgets.find(w => w.id === targetId)
+    const fKey = `${targetId}:${payload.field}`
     const resEditId = payload.resolutionEditId || `res-${payload.conflictId}-${payload.choice}`
     const parents = Array.isArray(payload.editIds) ? payload.editIds : []
     addAncestor(ancestors, resEditId, parents)
@@ -197,6 +231,8 @@ export function reduceSharedEvent(prevState, event) {
     if (widget) {
       if (payload.field === 'title') widget.title = payload.chosenValue
       else widget.config[payload.field] = payload.chosenValue
+    } else {
+      next.fields[fKey] = payload.chosenValue
     }
     return { state: next, conflict: true }
   }
@@ -205,7 +241,7 @@ export function reduceSharedEvent(prevState, event) {
 }
 
 export function publicDashboardState(internalState) {
-  return {
+  const result = {
     meta: { ...(internalState?.meta || {}) },
     widgets: (internalState?.widgets || []).map(w => ({
       id: w.id,
@@ -216,6 +252,10 @@ export function publicDashboardState(internalState) {
       y: w.y,
     })),
   }
+  if (internalState?.fields && Object.keys(internalState.fields).length > 0) {
+    result.fields = { ...internalState.fields }
+  }
+  return result
 }
 
 export function createInitialSessionReplayState(initial = null) {
@@ -286,6 +326,7 @@ export function describeSharedEvent(event) {
       return `Edit ${parts.join(' & ') || 'widget'}`
     }
     case 'deleteWidget': return `Delete widget ${p.id?.slice(0, 6) || ''}`
+    case 'editField': return `Field ${p.field}: "${String(p.value ?? '').slice(0, 24)}"`
     case 'resolveConflict': return `Resolve conflict (${p.choice}: "${p.chosenValue}")`
     case 'publishValidate': return 'Publish: Validate'
     case 'publishSnapshot': return `Publish: Snapshot ${p.snapshotId || ''}`
@@ -413,7 +454,9 @@ export function buildReplayTimeline({
           meta: replayDoc.getMap('meta').toJSON(),
           widgets: replayDoc.getArray('widgets').toJSON(),
         }
-      } else if (!replayDoc || ['chooseDataset', 'addWidget', 'moveWidget', 'editWidget', 'deleteWidget', 'resolveConflict'].includes(item.op)) {
+        const docFields = replayDoc.getMap('fields').toJSON()
+        if (Object.keys(docFields).length > 0) dashboard.fields = docFields
+      } else if (!replayDoc || ['chooseDataset', 'addWidget', 'moveWidget', 'editWidget', 'editField', 'deleteWidget', 'resolveConflict'].includes(item.op)) {
         dashboard = publicDashboardState(sharedState)
       }
       const markers = []

@@ -60,10 +60,19 @@ export function normalizeSessionData(raw, dashboardId) {
   const pendingAction = data.pendingAction && typeof data.pendingAction === 'object'
     ? structuredClone(data.pendingAction)
     : null
+  const tracked = data.tracked && typeof data.tracked === 'object'
+    ? structuredClone(data.tracked)
+    : {}
+  const hasTracked = Object.keys(tracked).some(key => {
+    const val = tracked[key]
+    if (val === undefined || val === null || val === '') return false
+    if (typeof val === 'object' && !Array.isArray(val)) return Object.keys(val).length > 0
+    return true
+  })
   const hasDrafts = Object.keys(drafts).length > 0
   const inProgress = typeof data.inProgress === 'boolean'
     ? (data.inProgress || Boolean(pendingAction))
-    : (hasLegacyDraft || hasDrafts || Boolean(pendingAction))
+    : (hasLegacyDraft || hasDrafts || hasTracked || Boolean(pendingAction))
 
   return {
     dashboardId,
@@ -77,6 +86,7 @@ export function normalizeSessionData(raw, dashboardId) {
     lastPublished: null,
     ...data,
     drafts,
+    tracked,
     draftFocus,
     pendingAction,
     inProgress,
@@ -291,10 +301,27 @@ export function createSessionState(
     return pushSessionHistory('network', info)
   }
 
+  function setTrackedValue(name, value, { touchActivity = true, startWork = true } = {}) {
+    const current = getSession()
+    const nextTracked = { ...(current.tracked || {}) }
+    if (value === undefined) delete nextTracked[name]
+    else nextTracked[name] = value
+    if (JSON.stringify(current.tracked?.[name]) === JSON.stringify(value)) return false
+    applyPatch(
+      {
+        dashboardId,
+        tracked: nextTracked,
+      },
+      { origin: draftOrigin, touchActivity, startWork, recordHistory: false },
+    )
+    return true
+  }
+
   return {
     getSession,
     getSessionHistory,
     setSession,
+    setTrackedValue,
     setDraftField,
     setDraftFocus,
     clearWidgetDrafts,

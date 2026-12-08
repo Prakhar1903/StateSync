@@ -3,4 +3,5 @@ dist/
 .env.local
 .env.*.local
 server/data/
+server/demo-data/
 server/stress-report.json

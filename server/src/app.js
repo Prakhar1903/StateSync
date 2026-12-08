@@ -11,7 +11,7 @@ import { setupWSConnection, docs as wsDocs } from '@y/websocket-server/utils'
 import { createAuthStore } from './permissions.js'
 import { createStore } from './store.js'
 
-const validRoom = /^(dashboard|session|log):[A-Za-z0-9_-]{1,64}$/
+const validRoom = /^(dashboard|session|log|private):[A-Za-z0-9_.-]{1,96}$/
 const maxPayloadBytes = 16 * 1024 * 1024
 const wsMessageSync = 0
 const wsMessageAwareness = 1
@@ -127,6 +127,7 @@ function extractBearerToken(request) {
 export async function createStateSyncServer({
   directory = process.env.STATESYNC_DATA_DIR || fileURLToPath(new URL('../data/', import.meta.url)),
   staticDir = null,
+  loanStaticDir = null,
   handoffTtlMs = 2 * 60 * 1000,
   accessGate = process.env.STATESYNC_ACCESS_KEY || '',
 } = {}) {
@@ -135,6 +136,16 @@ export async function createStateSyncServer({
   const sockets = new WebSocketServer({ noServer: true, maxPayload: maxPayloadBytes })
   const handoffs = new Map()
   const resolvedStaticDir = staticDir ? resolve(staticDir) : null
+  const resolvedLoanStaticDir = loanStaticDir ? resolve(loanStaticDir) : null
+
+  async function readDemoEpoch() {
+    try {
+      const value = await readFile(join(directory, 'demo-epoch'), 'utf8')
+      return value.trim() || null
+    } catch {
+      return null
+    }
+  }
 
   function pruneExpiredHandoffs() {
     const now = Date.now()
@@ -143,11 +154,10 @@ export async function createStateSyncServer({
     }
   }
 
-  async function tryServeStatic(pathname, response) {
-    if (!resolvedStaticDir) return false
-    const clean = pathname === '/' ? '/index.html' : pathname
-    const candidate = resolve(resolvedStaticDir, '.' + clean)
-    if (candidate !== resolvedStaticDir && !candidate.startsWith(resolvedStaticDir + sep)) {
+  async function tryServeFromRoot(rootDir, cleanPath, response) {
+    if (!rootDir) return false
+    const candidate = resolve(rootDir, '.' + cleanPath)
+    if (candidate !== rootDir && !candidate.startsWith(rootDir + sep)) {
       return false
     }
     let filePath = candidate
@@ -155,7 +165,7 @@ export async function createStateSyncServer({
       const info = await stat(filePath)
       if (!info.isFile()) throw new Error('Not a file')
     } catch {
-      filePath = join(resolvedStaticDir, 'index.html')
+      filePath = join(rootDir, 'index.html')
     }
     try {
       const data = await readFile(filePath)
@@ -170,6 +180,16 @@ export async function createStateSyncServer({
     } catch {
       return false
     }
+  }
+
+  async function tryServeStatic(pathname, response) {
+    if (resolvedLoanStaticDir && (pathname === '/loan' || pathname.startsWith('/loan/'))) {
+      const subPath = pathname === '/loan' || pathname === '/loan/' ? '/index.html' : pathname.slice('/loan'.length)
+      return tryServeFromRoot(resolvedLoanStaticDir, subPath, response)
+    }
+    if (!resolvedStaticDir) return false
+    const clean = pathname === '/' ? '/index.html' : pathname
+    return tryServeFromRoot(resolvedStaticDir, clean, response)
   }
 
   const server = createServer(async (request, response) => {
@@ -231,11 +251,13 @@ export async function createStateSyncServer({
           return
         }
         const token = auth.issueToken(user.userId)
+        const epoch = await readDemoEpoch()
         sendJson(response, 200, {
           token,
           userId: user.userId,
           name: user.name,
           role: user.role,
+          ...(epoch ? { epoch } : {}),
         })
       } catch (error) {
         sendJson(response, error.status || 400, { error: error.message })
@@ -259,6 +281,7 @@ export async function createStateSyncServer({
         handoffs.set(code, {
           code,
           userId: user.userId,
+          appId: typeof body?.appId === 'string' ? body.appId : 'dashboard',
           dashboardId: typeof body?.dashboardId === 'string' ? body.dashboardId : 'studio',
           sourceDeviceId: typeof body?.deviceId === 'string' ? body.deviceId : null,
           createdAt: now,
@@ -309,12 +332,15 @@ export async function createStateSyncServer({
           return
         }
         const token = auth.issueToken(user.userId)
+        const epoch = await readDemoEpoch()
         sendJson(response, 200, {
           token,
           userId: user.userId,
           name: user.name,
           role: user.role,
+          appId: entry.appId || 'dashboard',
           dashboardId: entry.dashboardId,
+          ...(epoch ? { epoch } : {}),
         })
       } catch (error) {
         sendJson(response, error.status || 400, { error: error.message })
@@ -329,10 +355,12 @@ export async function createStateSyncServer({
         sendJson(response, 401, { error: 'Invalid or missing token' })
         return
       }
+      const epoch = await readDemoEpoch()
       const payload = {
         userId: user.userId,
         name: user.name,
         role: user.role,
+        ...(epoch ? { epoch } : {}),
       }
       if (user.role === 'admin') {
         payload.users = auth.listUsers()

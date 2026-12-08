@@ -20,7 +20,6 @@ export function createIdentityClient({
 }) {
   const httpOrigin = toHttpOrigin(serverUrl)
   const keyFor = userId => `statesync-auth:${userId}`
-
   function getStoredAuth(userId) {
     try {
       const raw = storage.getItem(keyFor(userId))
@@ -138,14 +137,14 @@ export function createIdentityClient({
     }
   }
 
-  async function createHandoffCode(token, { dashboardId, deviceId } = {}, signal, customFetch = fetchImpl) {
+  async function createHandoffCode(token, { appId = 'dashboard', dashboardId, deviceId } = {}, signal, customFetch = fetchImpl) {
     const response = await customFetch(`${httpOrigin}/handoff`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
         Authorization: `Bearer ${token}`,
       },
-      body: JSON.stringify({ dashboardId, deviceId }),
+      body: JSON.stringify({ appId, dashboardId, deviceId }),
       signal,
     })
     const data = await response.json().catch(() => ({}))

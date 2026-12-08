@@ -9,20 +9,45 @@ export function makeConflictId(widgetId, field, editIdA, editIdB) {
   return `conflict:${widgetId}:${field}:${first}:${second}`
 }
 
-function getWidgetCurrentValue(doc, widgetId, field) {
-  const widgets = doc.getArray('widgets').toArray()
-  const widget = widgets.find(w => w.get('id') === widgetId)
-  if (!widget) return undefined
-  if (field === 'title') return widget.get('title')
-  const config = widget.get('config')
-  if (!config) return undefined
-  return config.get(field)
-}
-
-function getWidgetLabel(doc, widgetId) {
-  const widgets = doc.getArray('widgets').toArray()
-  const widget = widgets.find(w => w.get('id') === widgetId)
-  return widget?.get('title') || widgetId
+export const defaultFieldAdapter = {
+  isTargetActive(doc, targetId, sampleRecord) {
+    const widget = doc.getArray('widgets').toArray().find(w => w.get('id') === targetId)
+    if (widget) return true
+    if (sampleRecord?.kind === 'field') return true
+    if (sampleRecord?.field && doc.getMap('fields').has(fieldKey(targetId, sampleRecord.field))) {
+      return true
+    }
+    return false
+  },
+  getValue(doc, targetId, field) {
+    const widget = doc.getArray('widgets').toArray().find(w => w.get('id') === targetId)
+    if (widget) {
+      if (field === 'title') return widget.get('title')
+      const config = widget.get('config')
+      return config ? config.get(field) : undefined
+    }
+    return doc.getMap('fields').get(fieldKey(targetId, field))
+  },
+  getLabel(doc, targetId, sampleRecord) {
+    const widget = doc.getArray('widgets').toArray().find(w => w.get('id') === targetId)
+    if (widget) return widget.get('title') || targetId
+    return sampleRecord?.targetLabel || targetId
+  },
+  setValue(doc, targetId, field, value) {
+    const widget = doc.getArray('widgets').toArray().find(w => w.get('id') === targetId)
+    if (widget) {
+      if (field === 'title') {
+        if (widget.get('title') !== value) widget.set('title', value)
+      } else {
+        const config = widget.get('config')
+        if (config && config.get(field) !== value) config.set(field, value)
+      }
+      return
+    }
+    const fieldsMap = doc.getMap('fields')
+    const key = fieldKey(targetId, field)
+    if (fieldsMap.get(key) !== value) fieldsMap.set(key, value)
+  },
 }
 
 function isAncestor(ancestorId, targetId, parentMap) {
@@ -45,19 +70,19 @@ function isAncestor(ancestorId, targetId, parentMap) {
   return false
 }
 
-export function detectConflicts(doc, currentDeviceId) {
+export function detectConflicts(doc, currentDeviceId, fieldAdapter = defaultFieldAdapter) {
   const editHistory = doc.getMap('editHistory')
   const resolutions = doc.getMap('conflictResolutions')
-  const activeWidgetIds = new Set(doc.getArray('widgets').toArray().map(w => w.get('id')))
 
-  // Group edits by widgetId:field (skipping widgets that were deleted)
+  // Group edits by targetId:field (skipping deleted targets)
   const byField = new Map()
   for (const record of editHistory.values()) {
-    if (!record || !record.editId || !record.widgetId || !record.field) continue
-    if (!activeWidgetIds.has(record.widgetId)) continue
-    const key = fieldKey(record.widgetId, record.field)
+    const targetId = record?.targetId || record?.widgetId
+    if (!record || !record.editId || !targetId || !record.field) continue
+    if (!fieldAdapter.isTargetActive(doc, targetId, record)) continue
+    const key = fieldKey(targetId, record.field)
     if (!byField.has(key)) byField.set(key, [])
-    byField.get(key).push(record)
+    byField.get(key).push({ ...record, targetId, widgetId: targetId })
   }
 
   // Build causal parent map across edits and conflict resolutions
@@ -122,17 +147,21 @@ export function detectConflicts(doc, currentDeviceId) {
           continue
         }
         if (a.proposedValue === b.proposedValue) continue
-        const conflictId = makeConflictId(a.widgetId, a.field, a.editId, b.editId)
+        const targetId = a.targetId || a.widgetId
+        const conflictId = makeConflictId(targetId, a.field, a.editId, b.editId)
         if (resolutions.has(conflictId) || resolvedPairKeys.has(conflictId)) continue
 
         const mine = a.deviceId === currentDeviceId ? a : (b.deviceId === currentDeviceId ? b : a)
         const theirs = mine === a ? b : a
-        const mergedValue = getWidgetCurrentValue(doc, a.widgetId, a.field)
+        const mergedValue = fieldAdapter.getValue(doc, targetId, a.field)
+        const label = fieldAdapter.getLabel(doc, targetId, a)
 
         conflicts.push({
           conflictId,
-          widgetId: a.widgetId,
-          widgetTitle: getWidgetLabel(doc, a.widgetId),
+          targetId,
+          widgetId: targetId,
+          targetTitle: label,
+          widgetTitle: label,
           field: a.field,
           mine: {
             editId: mine.editId,
@@ -156,14 +185,22 @@ export function detectConflicts(doc, currentDeviceId) {
   return conflicts.sort((a, b) => a.conflictId.localeCompare(b.conflictId))
 }
 
-export function createConflictController({ doc, getDoc, onDocChange, deviceId, logEvent, canEdit }) {
+export function createConflictController({
+  doc,
+  getDoc,
+  onDocChange,
+  deviceId,
+  logEvent,
+  canEdit,
+  fieldAdapter = defaultFieldAdapter,
+}) {
   const resolveDoc = typeof getDoc === 'function' ? getDoc : () => doc
   let activeDoc = resolveDoc()
   const subscribers = new Set()
-  let current = detectConflicts(activeDoc, deviceId)
+  let current = detectConflicts(activeDoc, deviceId, fieldAdapter)
 
   function refresh() {
-    const next = detectConflicts(activeDoc, deviceId)
+    const next = detectConflicts(activeDoc, deviceId, fieldAdapter)
     if (JSON.stringify(next) !== JSON.stringify(current)) {
       current = next
       for (const cb of subscribers) cb(current)
@@ -193,24 +230,14 @@ export function createConflictController({ doc, getDoc, onDocChange, deviceId, l
         : conflict.mergedValue
 
     const resolutionEditId = `res-${conflictId}-${choice}`
-    const widgets = activeDoc.getArray('widgets').toArray()
-    const widget = widgets.find(w => w.get('id') === conflict.widgetId)
+    const targetId = conflict.targetId || conflict.widgetId
     const resolutions = activeDoc.getMap('conflictResolutions')
     const fieldVersions = activeDoc.getMap('fieldVersions')
     const editHistory = activeDoc.getMap('editHistory')
 
     const dashboardUpdate = transactForReplay(activeDoc, () => {
-      if (widget) {
-        if (conflict.field === 'title') {
-          if (widget.get('title') !== chosenValue) widget.set('title', chosenValue)
-        } else {
-          const config = widget.get('config')
-          if (config && config.get(conflict.field) !== chosenValue) {
-            config.set(conflict.field, chosenValue)
-          }
-        }
-      }
-      fieldVersions.set(fieldKey(conflict.widgetId, conflict.field), {
+      fieldAdapter.setValue(activeDoc, targetId, conflict.field, chosenValue)
+      fieldVersions.set(fieldKey(targetId, conflict.field), {
         editId: resolutionEditId,
         deviceId,
         value: chosenValue,
@@ -218,8 +245,11 @@ export function createConflictController({ doc, getDoc, onDocChange, deviceId, l
       })
       editHistory.set(resolutionEditId, {
         editId: resolutionEditId,
-        widgetId: conflict.widgetId,
+        targetId,
+        widgetId: targetId,
+        targetLabel: conflict.targetTitle || conflict.widgetTitle,
         field: conflict.field,
+        kind: conflict.kind,
         deviceId,
         proposedValue: chosenValue,
         parents: conflict.editIds,
@@ -227,7 +257,8 @@ export function createConflictController({ doc, getDoc, onDocChange, deviceId, l
       })
       resolutions.set(conflictId, {
         conflictId,
-        widgetId: conflict.widgetId,
+        targetId,
+        widgetId: targetId,
         field: conflict.field,
         choice,
         chosenValue,
@@ -241,7 +272,8 @@ export function createConflictController({ doc, getDoc, onDocChange, deviceId, l
     logEvent('resolveConflict', {
       dashboardUpdate,
       conflictId,
-      widgetId: conflict.widgetId,
+      targetId,
+      widgetId: targetId,
       field: conflict.field,
       choice,
       chosenValue,
